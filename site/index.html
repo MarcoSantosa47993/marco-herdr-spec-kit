@@ -39,7 +39,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-html { scroll-behavior: smooth; color-scheme: dark; }
+html { scroll-behavior: smooth; color-scheme: dark; overflow-x: hidden; -webkit-text-size-adjust: 100%; }
 body {
   background: var(--bg);
   color: var(--fg);
@@ -346,7 +346,8 @@ h2 {
   align-items: start;
 }
 @media (max-width: 1040px) {
-  .hero { grid-template-columns: 1fr; padding-top: 36px; }
+  .hero { grid-template-columns: minmax(0, 1fr); padding-top: 36px; }
+  .hero > * { min-width: 0; }
 }
 
 .hero-stage-pill {
@@ -572,7 +573,7 @@ h2 {
   min-height: 360px;
 }
 @media (max-width: 640px) {
-  .deck-grid { grid-template-columns: 1fr; }
+  .deck-grid { grid-template-columns: minmax(0, 1fr); }
 }
 .deck-tree {
   border-right: 1px solid var(--line);
@@ -1036,7 +1037,7 @@ h2 {
   align-items: stretch;
 }
 @media (max-width: 1020px) {
-  .dag-split { grid-template-columns: 1fr; }
+  .dag-split { grid-template-columns: minmax(0, 1fr); }
 }
 .dag-canvas {
   background: var(--panel);
