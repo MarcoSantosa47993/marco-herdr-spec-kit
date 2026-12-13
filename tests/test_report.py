@@ -1,0 +1,701 @@
+"""Tests for what a control room reads about a run: the coordinator's terminal and runs/<key>/run.json.
+
+Run from the repo root: python3 -m unittest discover -s tests -v
+"""
+
+import hashlib
+import json
+import os
+import statistics
+import subprocess
+import sys
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "skills", "run", "scripts"))
+import ledger  # noqa: E402
+import tasks  # noqa: E402
+import test_hsk_run  # noqa: E402  (the module, so its tests are not collected again here)
+from test_hsk import COORD, entry, write  # noqa: E402
+
+LINE = "repo %s · tier haiku · effort low · gate cmd:true · status pending"
+
+
+class RunMeta(unittest.TestCase):
+    setUp = test_hsk_run.Run.setUp
+    rules = test_hsk_run.Run.rules
+    tasksfile = test_hsk_run.Run.tasksfile
+    report = test_hsk_run.Run.report
+    handoff = test_hsk_run.Run.handoff
+    hsk = test_hsk_run.Run.hsk
+
+    def plan(self):
+        path = os.path.join(self.plans, "p-plan.md")
+        write(path, "---\nstatus: draft\n---\n\n# Plan\n")
+        return path
+
+    def coordinator(self):
+        return [r for r in self.e.registry("p") if r["role"] == "coordinator" and not r.get("close")]
+
+    def meta_path(self):
+        return os.path.join(self.e.state, "herdr-spec-kit", "runs", "p", "run.json")
+
+    def meta(self):
+        with open(self.meta_path()) as f:
+            return json.load(f)
+
+    def expected(self, spec=None, repos=(".",)):
+        return {"tasks_file": self.tasks, "spec": spec,
+                "repos": sorted(os.path.normpath(os.path.join(self.spec_dir, r)) for r in repos)}
+
+    def test_coordinator_record_carries_its_terminal(self):
+        self.hsk("approve", "plan", self.plan(), env={"HC_TERMINAL_ID": "t42"})
+        self.assertEqual([r.get("term") for r in self.coordinator()], ["t42"])
+
+    def test_no_term_key_without_a_terminal(self):
+        for value in (None, ""):
+            self.hsk("approve", "plan", self.plan(), env={"HC_TERMINAL_ID": value})
+        records = self.coordinator()
+        self.assertTrue(records)
+        for r in records:
+            self.assertNotIn("term", r)
+
+    def test_unknown_program_coordinator_has_term_and_open_until(self):
+        self.hsk("approve", "plan", self.plan(), env={"HC_TERMINAL_ID": "t42", "CLAUDE_CODE_SESSION_ID": None})
+        [r] = self.coordinator()
+        self.assertEqual((r["program"], r["term"]), ("unknown", "t42"))
+        self.assertIn("until", r)
+        self.assertIsNone(r["until"])
+
+    def test_pause_writes_run_json(self):
+        self.tasksfile([LINE % "b", LINE % ".", LINE % "b"])
+        self.hsk("pause", self.tasks)
+        self.assertEqual(self.meta(), self.expected(repos=(".", "b")))
+
+    def test_run_json_names_the_spec_file_when_there_is_one(self):
+        spec = os.path.join(self.spec_dir, "specs", "p-spec.md")
+        write(spec, "# Spec\n")
+        self.tasksfile([LINE % "."])
+        self.hsk("pause", self.tasks)
+        self.assertEqual(self.meta(), self.expected(spec=spec))
+
+    def test_approve_plan_writes_run_json(self):
+        self.tasksfile([LINE % "."])
+        self.hsk("approve", "plan", self.plan(), "--tasks")
+        self.assertEqual(self.meta(), self.expected())
+
+    def test_approve_plan_without_a_usable_tasks_file_writes_none(self):
+        self.hsk("approve", "plan", self.plan())
+        self.assertFalse(os.path.exists(self.meta_path()))
+        write(self.tasks, "---\nstatus: draft\n---\n\n- [ ] no id here\n")
+        self.hsk("approve", "plan", self.plan())
+        self.assertFalse(os.path.exists(self.meta_path()))
+
+    def test_unchanged_run_json_is_not_rewritten_and_a_changed_one_is(self):
+        self.tasksfile([LINE % "."])
+        self.hsk("pause", self.tasks)
+        os.utime(self.meta_path(), (1, 1))
+        self.hsk("pause", self.tasks)
+        self.assertEqual(os.stat(self.meta_path()).st_mtime, 1)
+        self.tasksfile([LINE % "b"])
+        self.hsk("pause", self.tasks)
+        self.assertEqual(self.meta(), self.expected(repos=("b",)))
+
+    def test_dispatch_answer_tick_and_resume_each_write_run_json(self):
+        self.tasksfile([LINE % "."])
+        self.rules([{"on": "run", "status": "working"}])
+        for args, words in ((("dispatch", self.tasks, "T1"), None), (("answer", self.tasks, "T1"), "yes\n"),
+                            (("tick", self.tasks), None), (("resume", self.tasks), None)):
+            if os.path.exists(self.meta_path()):
+                os.unlink(self.meta_path())
+            self.hsk(*args, stdin=words)
+            self.assertTrue(os.path.exists(self.meta_path()), args[0])
+
+    def test_a_run_json_that_cannot_be_written_does_not_break_the_command(self):
+        self.tasksfile([LINE % "."])
+        os.makedirs(self.meta_path())
+        self.assertEqual(self.hsk("pause", self.tasks), {"ok": True, "paused": True})
+
+    def test_record_run_starts_no_subprocess(self):
+        self.tasksfile([LINE % "."])
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": self.e.state}), \
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("subprocess")):
+            ledger.record_run(tasks.TasksFile(self.tasks))
+            self.assertEqual(ledger.read_run_meta("p"), self.expected())
+            self.assertIsNone(ledger.read_run_meta("other"))
+
+
+PR = "https://github.com/o/r/pull/87"
+RUN_KEYS = {"key", "title", "tasks_file", "spec", "paused", "pause_why", "budget", "cost", "coordinator", "live",
+            "changed_at", "finished_at"}
+GROUP_KEYS = {"worker", "worktree", "branch", "pr", "pr_number", "pr_state"}
+TASK_KEYS = {"id", "title", "tier", "effort", "status", "worker", "needs", "pr", "pr_number", "pr_state", "merge",
+             "merged", "verified", "term", "started", "ctx_pct", "cost", "waiting_on", "triage", "attempts",
+             "last_handoff_line"}
+ATTEMPT_KEYS = {"tier", "effort", "result", "cost", "started", "ended", "triage"}
+SESSION = "99999999-2222-3333-4444-555555555555"
+
+
+class ReportCase(unittest.TestCase):
+    setUp = test_hsk_run.Run.setUp
+    rules = test_hsk_run.Run.rules
+    tasksfile = test_hsk_run.Run.tasksfile
+    hsk = test_hsk_run.Run.hsk
+
+    def state_path(self, *parts):
+        return os.path.join(self.e.state, "herdr-spec-kit", *parts)
+
+    def fixture(self):
+        """Every status, a two-task worker group with a PR, merge and verify edges, three attempts."""
+        base = "repo . · tier haiku · effort low · gate pr · "
+        self.tasksfile([
+            "worker W1 · " + base + "status done · pr %s · merged 2026-12-01T09:00:00Z" % PR,
+            "needs T1 · worker W1 · " + base + "status accepted · pr " + PR,
+            "needs T1@merged · " + base + "status running · term t7 · started 2026-12-01T12:00:00Z · session %s"
+            " · triage gate · attempts haiku:low>sonnet:medium>opus:high" % SESSION,
+            "needs T2@verified · " + base + "status pending",
+            base + "status waiting · pr https://github.com/o/r/pull/88",
+            base + "status blocked",
+        ])
+        write(os.path.join(self.spec_dir, "specs", "p-spec.md"), "# Spec\n")
+        write(os.path.join(self.handoffs, "T1.md"), "# T1 handoff\n**Status:** done\n  last words  \n\n")
+        write(os.path.join(self.handoffs, ".T2.watch.json"), json.dumps({"stage": "review"}))
+        write(os.path.join(self.handoffs, ".T5.watch.json"), json.dumps({"stage": "checks", "summary": "CI running"}))
+        self.worktree = os.path.join(self.e.root, "wt")
+        os.makedirs(self.worktree)
+        write(os.path.join(self.handoffs, ".T1.worktree"), self.worktree + "\n")
+        attempt = {"spec": "p", "role": "worker", "task": "T3"}
+        write(self.state_path("ledger.jsonl"), "".join(json.dumps(dict(attempt, **kw)) + "\n" for kw in (
+            {"attempt": 1, "dollars": 0.5, "result": "fail", "minutes": 2, "triage": "gate"},
+            {"attempt": 2, "dollars": 0.25, "result": "timeout", "minutes": 1.5},
+            {"attempt": 1, "dollars": 9, "result": "pass", "spec": "other"})))
+        events = [{"time": "2026-12-01T10:%02d:00Z" % i, "task": "T1", "event": "n%d" % i} for i in range(55)]
+        events.insert(1, {"time": "2026-12-01T10:00:30Z", "task": "T3", "event": "dispatched", "attempt": 1})
+        write(self.state_path("runs", "p", "events.jsonl"),
+              "".join(json.dumps(x) + "\n" for x in events) + "not json\n")
+        write(self.state_path("runs", "p", "sessions.jsonl"), "".join(json.dumps(x) + "\n" for x in (
+            {"role": "coordinator", "session": "old", "program": "claude", "since": "2026-12-01T08:00:00Z",
+             "until": None, "term": "t1"},
+            {"role": "coordinator", "session": "old", "until": "2026-12-01T08:30:00Z", "close": True},
+            {"role": "coordinator", "session": COORD, "program": "claude", "since": "2026-12-01T09:00:00Z",
+             "until": None, "term": "t2"})))
+        self.e.transcript(COORD, [entry("r1", "2026-12-01T09:10:00Z", out=100000)])
+        write(self.state_path("sessions", SESSION + ".json"), json.dumps({"cost": 2.0, "context_pct": 40}))
+        self.e.config("[run]\nmax_run_dollars = 10\n")
+
+    def report(self, **kw):
+        out = self.hsk("report", self.tasks, **kw)
+        self.assertEqual(out["v"], 1)
+        return out
+
+
+class Report(ReportCase):
+    def test_run(self):
+        self.fixture()
+        out = self.report()
+        self.assertEqual(set(out), {"v", "run", "groups", "tasks", "needs_you", "events"})
+        run = out["run"]
+        self.assertEqual(set(run), RUN_KEYS)
+        self.assertEqual((run["key"], run["title"], run["tasks_file"]), ("p", "T", self.tasks))
+        self.assertEqual(run["spec"], os.path.join(self.spec_dir, "specs", "p-spec.md"))
+        self.assertEqual((run["paused"], run["pause_why"], run["live"], run["finished_at"]),
+                         (False, None, True, None))
+        self.assertEqual(run["coordinator"], {"term": "t2", "window_open": True})
+        self.assertEqual(run["budget"]["cap"], 10)
+        self.assertGreater(run["budget"]["spent"], 0)
+        self.assertGreater(run["cost"], 0)
+        self.assertEqual(run["changed_at"], "2026-12-01T10:54:00Z")
+        write(os.path.join(self.plans, ".p.pause"), "x\n")
+        self.assertTrue(self.report()["run"]["paused"])
+
+    def test_groups_and_tasks(self):
+        self.fixture()
+        out = self.report()
+        [group] = out["groups"]
+        self.assertEqual(group, {"worker": "W1", "worktree": self.worktree, "branch": "p/T1", "pr": PR,
+                                 "pr_number": 87, "pr_state": "review"})
+        self.assertEqual(set(group), GROUP_KEYS)
+        tasks_ = {t["id"]: t for t in out["tasks"]}
+        self.assertEqual(list(tasks_), ["T1", "T2", "T3", "T4", "T5", "T6"])
+        for t in tasks_.values():
+            self.assertEqual(set(t), TASK_KEYS, t["id"])
+        self.assertEqual([t["status"] for t in tasks_.values()],
+                         ["done", "accepted", "running", "pending", "waiting", "blocked"])
+        t1, t3 = tasks_["T1"], tasks_["T3"]
+        self.assertEqual((t1["title"], t1["tier"], t1["effort"], t1["worker"], t1["merge"]),
+                         ("Task 1", "haiku", "low", "W1", "never"))
+        self.assertEqual((t1["pr_number"], t1["pr_state"], t1["merged"], t1["last_handoff_line"]),
+                         (87, "merged", "2026-12-01T09:00:00Z", "last words"))
+        self.assertEqual((tasks_["T5"]["pr_number"], tasks_["T5"]["pr_state"]), (88, "checks"))
+        self.assertEqual((t3["term"], t3["started"], t3["triage"], t3["ctx_pct"], t3["cost"], t3["verified"]),
+                         ("t7", "2026-12-01T12:00:00Z", "gate", 40, 2.0, None))
+        self.assertEqual(t3["needs"], [{"id": "T1", "at": "merged", "met": True}])
+        self.assertEqual(tasks_["T4"]["needs"], [{"id": "T2", "at": "verified", "met": False}])
+        self.assertEqual(tasks_["T2"]["needs"], [{"id": "T1", "at": None, "met": True}])
+
+    def test_attempts(self):
+        self.fixture()
+        attempts = self.report()["tasks"][2]["attempts"]
+        for a in attempts:
+            self.assertEqual(set(a), ATTEMPT_KEYS)
+        self.assertEqual([(a["tier"], a["effort"], a["result"], a["cost"], a["triage"]) for a in attempts],
+                         [("haiku", "low", "fail", 0.5, "gate"), ("sonnet", "medium", "timeout", 0.25, None),
+                          ("opus", "high", "running", None, None)])
+        self.assertEqual([(a["started"], a["ended"]) for a in attempts],
+                         [("2026-12-01T10:00:30Z", "2026-12-01T10:02:30Z"), (None, None),
+                          ("2026-12-01T12:00:00Z", None)])
+
+    def test_waiting_on_is_the_boards_note(self):
+        self.fixture()
+        notes = {t["id"]: t["waiting_on"] for t in self.report()["tasks"]}
+        self.assertEqual(notes, {"T1": None, "T2": None, "T3": None, "T4": "PR " + PR, "T5": "CI running",
+                                 "T6": "person"})
+        board = subprocess.run([sys.executable, os.path.join(test_hsk_run.SCRIPTS, "tasks.py"), "board", self.tasks],
+                               capture_output=True, text=True, env=self.e.env).stdout.splitlines()
+        for tid, note in notes.items():
+            if note:
+                [line] = [x for x in board if x.startswith(tid + " ")]
+                self.assertIn(note, line)
+
+    def test_events_are_the_last_50_newest_first(self):
+        self.fixture()
+        events = self.report()["events"]
+        self.assertLessEqual(len(events), 50)
+        self.assertEqual((events[0]["event"], events[1]["event"]), ("n54", "n53"))
+
+    def test_a_bad_pr_toml_gives_a_null_merge_policy(self):
+        self.tasksfile([LINE % "."])
+        write(os.path.join(self.e.root, "xdg", "herdr-spec-kit", "gates", "pr.toml"), "[nope]\n")
+        self.assertIsNone(self.report()["tasks"][0]["merge"])
+
+    def test_a_tasks_file_that_never_ran(self):
+        self.tasksfile([LINE % "."])
+        out = self.report()
+        self.assertFalse(os.path.exists(self.e.state))
+        self.assertEqual(out["run"]["coordinator"], {"term": None, "window_open": False})
+        self.assertEqual((out["groups"], out["events"], out["tasks"][0]["attempts"]), ([], [], []))
+        self.assertRegex(out["run"]["changed_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_grammar_errors_fail(self):
+        write(self.tasks, "- [ ] no id here\n")
+        code, _, err = self.e.hsk("report", self.tasks)
+        self.assertEqual(code, 1)
+        self.assertIn("grammar", err)
+
+
+class ReadOnly(ReportCase):
+    def snapshot(self, tops=None):
+        out = {}
+        for top in tops or (self.spec_dir, self.e.state):
+            for folder, dirs, files in os.walk(top):
+                for name in dirs:
+                    out[os.path.join(folder, name)] = None
+                for name in files:
+                    path = os.path.join(folder, name)
+                    if name == "cost-cache.json" and os.path.dirname(folder) == self.state_path("runs"):
+                        continue
+                    st = os.stat(path)
+                    with open(path, "rb") as f:
+                        out[path] = (st.st_size, st.st_mtime_ns, hashlib.sha1(f.read()).hexdigest())
+        return out
+
+    def test_report_changes_nothing_and_starts_no_program(self):
+        self.fixture()
+        log = os.path.join(self.e.root, "shims.log")
+        shims = os.path.join(self.e.root, "shims")
+        for name in ("hc", "gh", "git"):
+            write(os.path.join(shims, name), '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' % (name, log), 0o755)
+        before = self.snapshot()
+        self.report(env={"PATH": shims + os.pathsep + self.e.env["PATH"]})
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(os.path.exists(self.state_path("runs", "p", "cost-cache.json")))
+        self.assertFalse(os.path.exists(log))
+
+PASSED_LINE = "repo . · tier haiku · effort low · gate pr · status done"
+
+
+class StateCase(ReportCase):
+    """One task per test, with the state each rule reads written by the test."""
+
+    def task_lines(self, *extra):
+        self.tasksfile(["repo . · tier haiku · effort low · gate pr · " + x for x in extra])
+        os.utime(self.tasks, (0, 0))
+
+    def pr_toml(self, policy="ask", rounds=2):
+        write(os.path.join(self.e.root, "xdg", "herdr-spec-kit", "gates", "pr.toml"),
+              '[merge]\npolicy = "%s"\n\n[checks]\nmax_fix_rounds = %d\n' % (policy, rounds))
+
+    def sidecar(self, n, **kw):
+        write(os.path.join(self.handoffs, ".T%d.watch.json" % n), json.dumps(kw))
+
+    def events(self, *lines):
+        write(self.state_path("runs", "p", "events.jsonl"), "".join(json.dumps(x) + "\n" for x in lines))
+
+    def drive(self, **kw):
+        write(self.state_path("runs", "p", "drive.json"), json.dumps(kw))
+
+    def pause(self):
+        write(os.path.join(self.plans, ".p.pause"), "x\n")
+
+    def windows(self, *records):
+        write(self.state_path("runs", "p", "sessions.jsonl"), "".join(json.dumps(x) + "\n" for x in records))
+
+    def items(self):
+        return self.report()["needs_you"]
+
+    def kinds(self):
+        return [(x["kind"], x["task"]) for x in self.items()]
+
+
+EPOCH = "1970-01-01T00:00:00Z"
+NINE = "2026-12-01T09:00:00Z"
+TEN = "2026-12-01T10:00:00Z"
+
+
+class NeedsYou(StateCase):
+    def test_merge_when_done_and_the_policy_asks(self):
+        self.task_lines("status done · merge ask · pr " + PR)
+        self.pr_toml()
+        self.assertEqual(self.items(), [])
+        self.sidecar(1, stage="done")
+        self.assertEqual(self.items(), [{"kind": "merge", "task": "T1", "pr": PR, "question": None, "since": EPOCH}])
+        self.pr_toml(policy="never")
+        self.assertEqual(self.items(), [])
+        self.pr_toml()
+        self.task_lines("status done · merge ask · merged %s · pr %s" % (NINE, PR))
+        self.assertEqual(self.items(), [])
+
+    def test_fix_once_the_round_cap_is_reached(self):
+        self.task_lines("status waiting · pr " + PR)
+        self.pr_toml(rounds=2)
+        self.sidecar(1, stage="fix_needed", fix_rounds=1)
+        self.assertEqual(self.items(), [])
+        self.sidecar(1, stage="fix_needed", fix_rounds=2)
+        self.assertEqual(self.items(), [{"kind": "fix", "task": "T1", "pr": PR, "question": None, "since": EPOCH}])
+        self.sidecar(1, stage="fix_needed", fix_rounds=2, extra_fix_rounds=1)
+        self.assertEqual(self.items(), [])
+        self.sidecar(1, stage="fix_needed", fix_rounds=3, extra_fix_rounds=1)
+        self.assertEqual(self.kinds(), [("fix", "T1")])
+
+    def test_answer_asks_the_handoffs_last_line(self):
+        self.task_lines("status blocked")
+        write(os.path.join(self.handoffs, "T1.md"), "# T1 handoff\nWhich region?\n")
+        self.events({"time": NINE, "task": "T1", "why": "from the event"})
+        self.assertEqual(self.items(), [{"kind": "answer", "task": "T1", "pr": None, "question": "Which region?",
+                                         "since": NINE}])
+
+    def test_answer_falls_back_to_the_latest_events_why(self):
+        self.task_lines("status blocked")
+        self.assertEqual(self.items()[0]["question"], None)
+        self.events({"time": NINE, "task": "T1", "why": "old"}, {"time": TEN, "task": "T1", "why": "git refused"},
+                    {"time": TEN, "task": "T2", "why": "other"})
+        self.assertEqual(self.items()[0]["question"], "git refused")
+
+    def test_resume_when_paused(self):
+        self.task_lines("status pending")
+        self.pause()
+        self.events({"time": NINE, "event": "paused"}, {"time": TEN, "event": "resumed"})
+        self.assertEqual(self.items(), [{"kind": "resume", "task": None, "pr": None, "question": None,
+                                         "since": NINE}])
+
+    def test_resume_when_budget_blocked_even_with_no_task_to_unblock(self):
+        self.task_lines("status pending")
+        self.drive(budget_blocked=[])
+        self.events({"time": NINE, "event": "paused"}, {"time": TEN, "event": "budget_cap"})
+        self.assertEqual([(x["kind"], x["since"]) for x in self.items()], [("resume", TEN)])
+
+    def test_since_is_the_event_then_polled_at_then_the_mtime(self):
+        self.task_lines("status blocked")
+        self.assertEqual(self.items()[0]["since"], EPOCH)
+        self.sidecar(1, polled_at=NINE)
+        self.assertEqual(self.items()[0]["since"], NINE)
+        self.events({"time": TEN, "task": "T1"})
+        self.assertEqual(self.items()[0]["since"], TEN)
+
+    def test_oldest_first(self):
+        self.task_lines("status blocked", "status blocked")
+        self.pause()
+        self.events({"time": TEN, "task": "T1"}, {"time": NINE, "task": "T2"},
+                    {"time": "2026-12-01T09:30:00Z", "event": "paused"})
+        self.assertEqual(self.kinds(), [("answer", "T2"), ("resume", None), ("answer", "T1")])
+
+    def test_a_bad_pr_toml_skips_merge_and_fix_only(self):
+        self.task_lines("status blocked · pr " + PR)
+        self.sidecar(1, stage="fix_needed", fix_rounds=9)
+        write(os.path.join(self.e.root, "xdg", "herdr-spec-kit", "gates", "pr.toml"), "[nope]\n")
+        out = self.report()
+        self.assertEqual([x["kind"] for x in out["needs_you"]], ["answer"])
+        self.assertIsNone(out["run"]["finished_at"])
+        self.task_lines("status done · pr " + PR)  # here next_state needs the pr.toml
+        self.assertIsNone(self.report()["run"]["finished_at"])
+
+
+class RunState(StateCase):
+    def run_info(self):
+        return self.report()["run"]
+
+    def test_pause_why_person_then_budget(self):
+        self.task_lines("status pending")
+        self.assertIsNone(self.run_info()["pause_why"])
+        self.pause()
+        self.assertEqual(self.run_info()["pause_why"], "person")
+        self.drive(budget_blocked=["T1"])
+        self.assertEqual(self.run_info()["pause_why"], "budget")
+
+    def test_finished_at_only_when_every_task_is_done(self):
+        self.task_lines("status done", "status pending")
+        self.assertIsNone(self.run_info()["finished_at"])
+        self.task_lines("status done", "status accepted")
+        self.assertEqual(self.run_info()["finished_at"], EPOCH)
+        self.events({"time": NINE}, {"time": TEN})
+        self.assertEqual(self.run_info()["finished_at"], TEN)
+
+    def test_window_open_follows_the_windows(self):
+        self.task_lines("status pending")
+        opened = {"role": "coordinator", "session": COORD, "since": NINE, "until": None}
+        self.windows(opened)
+        self.assertTrue(self.run_info()["coordinator"]["window_open"])
+        self.windows(opened, {"role": "coordinator", "session": COORD, "until": TEN, "close": True})
+        self.assertFalse(self.run_info()["coordinator"]["window_open"])
+
+    def test_live_with_an_open_window_or_a_running_or_waiting_task_until_finished(self):
+        self.task_lines("status pending")
+        self.assertFalse(self.run_info()["live"])
+        for status in ("running", "waiting"):
+            self.task_lines("status " + status)
+            self.assertTrue(self.run_info()["live"], status)
+        window = {"role": "coordinator", "session": COORD, "since": NINE, "until": None}
+        self.windows(window)
+        self.task_lines("status pending")
+        self.assertTrue(self.run_info()["live"])
+        self.task_lines("status done")
+        self.assertFalse(self.run_info()["live"])
+
+RUN_ROW = {"key", "title", "tasks_file", "spec", "repos", "worktrees", "coordinator", "terms", "live", "changed_at",
+           "finished_at", "paused", "needs_you"}
+
+
+class Runs(ReportCase):
+    def add_run(self, key, lines, changed=None, meta=True):
+        """A throwaway spec folder with a tasks file, and the run.json and events the kit would leave."""
+        top = os.path.join(self.e.root, "work-" + key)
+        path = os.path.join(top, "plans", key + "-tasks.md")
+        write(path, test_hsk_run.HEADER + "".join("- [ ] [[x]] · T%d · %s\n" % (i + 1, x)
+                                                 for i, x in enumerate(lines)))
+        if meta:
+            write(self.state_path("runs", key, "run.json"),
+                  json.dumps({"tasks_file": path, "spec": None, "repos": [top]}))
+        if changed:
+            write(self.state_path("runs", key, "events.jsonl"), json.dumps({"time": changed}) + "\n")
+        return path
+
+    def runs(self, **kw):
+        out = self.hsk("runs", **kw)
+        self.assertEqual(out["v"], 1)
+        return out["runs"]
+
+    def by_key(self):
+        return {r["key"]: r for r in self.runs()}
+
+    def open_window(self, key, term="t5"):
+        write(self.state_path("runs", key, "sessions.jsonl"), json.dumps(
+            {"role": "coordinator", "session": COORD, "since": NINE, "until": None, "term": term}) + "\n")
+
+    def two_runs(self):
+        base = "repo . · tier haiku · gate pr · status "
+        a = self.add_run("a", ["worker W1 · " + base + "running · term t7", "worker W1 · " + base + "blocked · term t7",
+                               base + "pending · term t9"], changed=NINE)
+        plans = os.path.dirname(a)
+        self.worktree = os.path.join(self.e.root, "wt-a")
+        os.makedirs(self.worktree)
+        write(os.path.join(plans, "a-handoffs", ".T1.worktree"), self.worktree + "\n")
+        write(os.path.join(os.path.dirname(plans), "specs", "a-spec.md"), "# Spec\n")
+        write(os.path.join(plans, ".a.pause"), "x\n")
+        self.open_window("a")
+        b = self.add_run("b", [base + "done"], changed=TEN)
+        return a, b
+
+    def test_every_field(self):
+        a, b = self.two_runs()
+        newest, older = self.runs()
+        self.assertEqual(set(newest), RUN_ROW)
+        self.assertEqual(set(older), RUN_ROW)
+        self.assertEqual((newest["key"], older["key"]), ("b", "a"))
+        top = os.path.dirname(os.path.dirname(a))
+        self.assertEqual(older, {
+            "key": "a", "title": "T", "tasks_file": a, "spec": os.path.join(top, "specs", "a-spec.md"),
+            "repos": [top], "worktrees": [self.worktree], "coordinator": {"term": "t5", "window_open": True},
+            "terms": ["t7", "t9"], "live": True, "changed_at": NINE, "finished_at": None, "paused": True,
+            "needs_you": 2})
+        self.assertEqual((newest["spec"], newest["worktrees"], newest["terms"], newest["needs_you"]),
+                         (None, [], [], 0))
+        for row, path in ((older, a), (newest, b)):
+            report = self.hsk("report", path)
+            for k in ("key", "title", "tasks_file", "spec", "coordinator", "live", "changed_at", "finished_at",
+                      "paused"):
+                self.assertEqual(row[k], report["run"][k], k)
+            self.assertEqual(row["needs_you"], len(report["needs_you"]))
+
+    def test_only_runs_with_a_readable_tasks_file_are_listed(self):
+        self.add_run("good", [LINE % "."])
+        self.add_run("nometa", [LINE % "."], changed=NINE, meta=False)
+        os.unlink(self.add_run("gone", [LINE % "."]))
+        write(self.add_run("broken", [LINE % "."]), "- [ ] no id here\n")
+        with open(self.add_run("binary", [LINE % "."]), "wb") as f:
+            f.write(b"\xff\xfe")
+        write(self.state_path("runs", "odd name!", "run.json"), "{}")
+        write(self.state_path("runs", "empty", "run.json"), "[]")
+        self.assertEqual([r["key"] for r in self.runs()], ["good"])
+
+    def test_no_state_folder_is_an_empty_list(self):
+        self.assertEqual(self.runs(), [])
+
+    def test_live(self):
+        self.add_run("window", [LINE % "."])
+        self.open_window("window")
+        self.add_run("running", ["repo . · tier haiku · gate pr · status running"])
+        self.add_run("done", ["repo . · tier haiku · gate pr · status done"])
+        self.open_window("done")
+        self.assertEqual({k: r["live"] for k, r in self.by_key().items()},
+                         {"window": True, "running": True, "done": False})
+
+    def test_runs_changes_nothing_and_starts_no_program(self):
+        self.two_runs()
+        log = os.path.join(self.e.root, "shims.log")
+        shims = os.path.join(self.e.root, "shims")
+        for name in ("hc", "gh", "git"):
+            write(os.path.join(shims, name), '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' % (name, log), 0o755)
+        tops = [os.path.join(self.e.root, x) for x in ("work-a", "work-b")] + [self.e.state]
+        before = ReadOnly.snapshot(self, tops)
+        self.assertEqual(len(self.runs(env={"PATH": shims + os.pathsep + self.e.env["PATH"]})), 2)
+        self.assertEqual(ReadOnly.snapshot(self, tops), before)
+        self.assertFalse(os.path.exists(log))
+
+class CostCache(ReportCase):
+    def priced_run(self):
+        self.tasksfile([LINE % "."])
+        write(self.state_path("runs", "p", "sessions.jsonl"), json.dumps(
+            {"role": "coordinator", "session": COORD, "program": "claude", "since": NINE, "until": None}) + "\n")
+        self.e.transcript(COORD, [entry("r1", "2026-12-01T09:10:00Z", out=100000)])
+        self.e.transcript(COORD, [entry("s1", "2026-12-01T09:11:00Z", out=1000)], sub="agent-1")
+        self.main = os.path.join(self.e.project, COORD + ".jsonl")
+        self.sub = os.path.join(self.e.project, COORD, "subagents", "agent-1.jsonl")
+        self.path = self.state_path("runs", "p", "cost-cache.json")
+
+    def cache(self):
+        with open(self.path) as f:
+            return json.load(f)
+
+    def cost(self):
+        return self.report()["run"]["cost"]
+
+    def assert_matches_transcripts(self, *paths):
+        files = self.cache()["files"]
+        self.assertEqual(sorted(files), sorted(paths))
+        for path in paths:
+            st = os.stat(path)
+            self.assertEqual(files[path][:2], [st.st_mtime, st.st_size])
+
+    def test_written_once_and_read_back(self):
+        self.priced_run()
+        first = self.cost()
+        self.assertGreater(first, 0)
+        self.assert_matches_transcripts(self.main, self.sub)
+        os.utime(self.path, (1, 1))
+        self.assertEqual(self.cost(), first)
+        self.assertEqual(os.stat(self.path).st_mtime, 1)
+
+    def test_an_unchanged_transcript_is_not_parsed_again(self):
+        self.priced_run()
+        first = self.cost()
+        data = self.cache()
+        data["files"][self.main][2][0][2]["output"] *= 2  # only a reader of the cache sees this
+        write(self.path, json.dumps(data))
+        self.assertGreater(self.cost(), first)
+
+    def test_a_changed_transcript_is_parsed_again(self):
+        self.priced_run()
+        first = self.cost()
+        with open(self.main, "a") as f:
+            f.write(entry("r2", "2026-12-01T09:20:00Z", out=100000) + "\n")
+        self.assertGreater(self.cost(), first)
+        self.assert_matches_transcripts(self.main, self.sub)
+
+    def test_a_deleted_transcript_is_dropped(self):
+        self.priced_run()
+        self.cost()
+        os.unlink(self.sub)
+        self.cost()
+        self.assert_matches_transcripts(self.main)
+
+    def test_a_bad_cache_file_is_ignored_and_rewritten(self):
+        self.priced_run()
+        first = self.cost()
+        good = self.cache()
+        wrong_record = json.loads(json.dumps(good))
+        del wrong_record["files"][self.main][2][0][2]["output"]
+        wrong_time = json.loads(json.dumps(good))
+        wrong_time["files"][self.main][2][0][1] = "yesterday"
+        for bad in ("{not json", "[]", '{"v": 1, "files": []}', '{"v": 1, "files": {"x": 3}}',
+                    json.dumps(dict(good, v=99)), json.dumps(wrong_record), json.dumps(wrong_time)):
+            write(self.path, bad)
+            self.assertEqual(self.cost(), first, bad)
+            self.assertEqual(self.cache(), good, bad)
+
+    def test_runs_leaves_a_current_cache_alone(self):
+        self.priced_run()
+        self.cost()
+        write(self.state_path("runs", "p", "run.json"), json.dumps({"tasks_file": self.tasks, "repos": []}))
+        os.utime(self.path, (1, 1))
+        self.assertEqual(len(self.hsk("runs")["runs"]), 1)
+        self.assertEqual(os.stat(self.path).st_mtime, 1)
+
+
+class Speed(ReportCase):
+    """A 30-task run with 90 attempts must report in under half a second once the cache is warm."""
+
+    def big_run(self):
+        lines, sessions, ledger_, events = [], [], [], []
+        window = {"role": "coordinator", "session": COORD, "program": "claude", "since": NINE, "until": None}
+        sessions.append(window)
+        for n in range(1, 31):
+            sid = "%08d-0000-0000-0000-000000000000" % n
+            status = ("done", "running", "waiting", "blocked", "pending")[n % 5]
+            lines.append("worker W%d · repo . · tier haiku · effort low · gate pr · status %s · session %s"
+                         " · term t%d · started %s · pr %s · attempts haiku:low>sonnet:medium>opus:high"
+                         % ((n - 1) // 3 + 1, status, sid, n, NINE, PR))
+            self.e.transcript(sid, [entry("%d-%d" % (n, i), "2026-12-01T09:%02d:%02dZ" % (i // 60, i % 60))
+                                    for i in range(300)])
+            sessions.append({"role": "worker", "session": sid, "program": "claude", "task": "T%d" % n,
+                             "since": NINE})
+            ledger_ += [{"spec": "p", "role": "worker", "task": "T%d" % n, "attempt": i, "dollars": 0.1,
+                         "result": "fail", "minutes": 3} for i in (1, 2, 3)]
+            write(os.path.join(self.handoffs, ".T%d.watch.json" % n), json.dumps({"stage": "checks"}))
+            write(os.path.join(self.handoffs, "T%d.md" % n), "# T%d handoff\nlast\n" % n)
+        self.tasksfile(lines)
+        events = [{"time": TEN, "task": "T%d" % (i % 30 + 1), "event": "polled"} for i in range(200)]
+        for path, records in ((self.state_path("runs", "p", "sessions.jsonl"), sessions),
+                              (self.state_path("ledger.jsonl"), ledger_),
+                              (self.state_path("runs", "p", "events.jsonl"), events)):
+            write(path, "".join(json.dumps(x) + "\n" for x in records))
+
+    def test_median_report_time(self):
+        self.big_run()
+        out = self.report()
+        self.assertEqual((len(out["tasks"]), sum(len(t["attempts"]) for t in out["tasks"])), (30, 90))
+        self.assertGreater(out["run"]["cost"], 0)
+        times = []
+        for _ in range(5):
+            began = time.perf_counter()
+            self.report()
+            times.append(time.perf_counter() - began)
+        median = statistics.median(times)
+        print("hsk report, 30 tasks, warm cache: median %.0f ms" % (median * 1000), file=sys.stderr)
+        self.assertLess(median, 0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

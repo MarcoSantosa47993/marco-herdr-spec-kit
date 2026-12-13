@@ -6,8 +6,11 @@ only by scripts. <key> is the spec prefix, or the draft's short name before the 
 
   launched agent  {run, role, session, coordinator_session, term, program, model, effort, task, round,
                    label, since}; a later line with the same session adds fields (e.g. term).
-  coordinator     {run, role: coordinator, session, program, since, until: null}: a window opened by a
-                   state-changing command; {run, role: coordinator, session, until, close: true} ends it.
+  coordinator     {run, role: coordinator, session, program, since, until: null, term}: a window opened by
+                   a state-changing command (term: its Herdr terminal, when it has one);
+                   {run, role: coordinator, session, until, close: true} ends it.
+
+runs/<key>/run.json names the run's tasks file, spec and repos (`record_run`).
 
 Cost is computed from the Claude Code transcripts ($CLAUDE_CONFIG_DIR/projects/*/<session>.jsonl), never
 written by a model: each launched session with its /clear chain and subagents, each coordinator window
@@ -82,6 +85,32 @@ def write_drive(key, **kv):
 def note_change(key):
     """Something in the run changed: restart the idle clock."""
     return write_drive(key, last_change_ts=time.time(), idle=None)
+
+
+def run_meta_path(key):
+    """runs/<key>/run.json: tasks_file, spec, repos."""
+    return os.path.join(run_dir(key), "run.json")
+
+
+def read_run_meta(key):
+    return tasks.read_json(run_meta_path(key))
+
+
+def record_run(tf):
+    """Write run.json when it is missing or differs. Runs no subprocess; a failed write is ignored."""
+    try:
+        repos = {tf.repo_abs(t.get("repo")) for t in tf.tasks()}
+        meta = {"tasks_file": tf.path, "spec": tf.doc_path("specs", "-spec.md"),
+                "repos": sorted(repos - {None})}
+        if read_run_meta(tf.prefix) == meta:
+            return
+        path = run_meta_path(tf.prefix)
+        os.makedirs(run_dir(tf.prefix), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
 
 
 def append(key, record):
@@ -170,13 +199,16 @@ def open_window(key):
     """Called by state-changing commands only. Opens a window for the calling coordinator session on
     this run, closing its window on any other run first. Agents the kit started (HSK_ROLE set) are
     not coordinators and open nothing. A coordinator with no session id (not Claude Code) is
-    registered once as program unknown."""
+    registered once as program unknown. The record carries its Herdr terminal (HC_TERMINAL_ID)."""
     if os.environ.get("HSK_ROLE"):
         return None
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    term = os.environ.get("HC_TERMINAL_ID")
+    where = {"term": term} if term else {}
     if not sid:
         if not any(r.get("role") == "coordinator" and r.get("program") == "unknown" for r in records(key)):
-            return append(key, {"role": "coordinator", "session": None, "program": "unknown", "since": stamp()})
+            return append(key, dict({"role": "coordinator", "session": None, "program": "unknown", "since": stamp(),
+                                     "until": None}, **where))
         return None
     index = os.path.join(state_dir(), "coordinators", sid + ".json")
     current = tasks.read_json(index)
@@ -191,7 +223,8 @@ def open_window(key):
     os.makedirs(os.path.dirname(index), exist_ok=True)
     with open(index, "w", encoding="utf-8") as f:
         json.dump({"run": key, "since": t}, f)
-    return append(key, {"role": "coordinator", "session": sid, "program": "claude", "since": t, "until": None})
+    return append(key, dict({"role": "coordinator", "session": sid, "program": "claude", "since": t,
+                             "until": None}, **where))
 
 
 def close_windows(key):
@@ -246,9 +279,80 @@ LONG_WAIT = 300
 
 # Parsed transcripts, by path: (mtime, size, [(rid, time, record, sent)]). Keeps `board --watch` cheap.
 _CACHE = {}
+# The runs whose disk cache is loaded, by key: ({path: (mtime, size)} as on disk, paths asked for since).
+_OPEN = {}
+CACHE_VERSION = 1
+
+
+def cost_cache_path(key):
+    """runs/<key>/cost-cache.json: _CACHE's entries for the transcripts this run's reports priced."""
+    return os.path.join(run_dir(key), "cost-cache.json")
+
+
+def _cached_time(value):
+    if value is None:
+        return None
+    parsed = tasks.parse_iso(value)
+    if parsed is None:
+        raise ValueError("bad time %r" % (value,))
+    return parsed
+
+
+def _cached_usage(rec):
+    for u in [rec] + rec["advisor"]:
+        if not isinstance(u["model"], (str, type(None))) or \
+                not all(isinstance(u[k], (int, float)) for k in ("input", "w5", "w1", "read", "output")):
+            raise ValueError("bad usage record")
+    return rec
+
+
+def _read_cost_cache(key):
+    """{path: _CACHE entry}; empty when the file is missing, unreadable or the wrong shape."""
+    data = tasks.read_json(cost_cache_path(key))
+    try:
+        if data["v"] != CACHE_VERSION:
+            return {}
+        return {path: (mtime, size, [(rid, _cached_time(at), _cached_usage(rec), _cached_time(sent))
+                                     for rid, at, rec, sent in reqs])
+                for path, (mtime, size, reqs) in data["files"].items()}
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return {}
+
+
+def load_cost_cache(key):
+    """Fill _CACHE from the run's disk cache; pair with save_cost_cache."""
+    stored = _read_cost_cache(key)
+    for path, hit in stored.items():
+        _CACHE.setdefault(path, hit)
+    _OPEN[key] = ({path: hit[:2] for path, hit in stored.items()}, set())
+
+
+def save_cost_cache(key):
+    """Write the run's disk cache when its transcripts changed since the load. Never fails."""
+    stored, asked = _OPEN.pop(key)
+    keep = {path: _CACHE[path] for path in set(stored) | asked if path in _CACHE and os.path.exists(path)}
+    if {path: hit[:2] for path, hit in keep.items()} == stored:
+        return
+
+    def iso(t):
+        return None if t is None else t.isoformat()
+
+    files = {path: [mtime, size, [[rid, iso(at), rec, iso(sent)] for rid, at, rec, sent in reqs]]
+             for path, (mtime, size, reqs) in keep.items()}
+    path = cost_cache_path(key)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        os.makedirs(run_dir(key), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"v": CACHE_VERSION, "files": files}, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def file_requests(path):
+    for _, asked in _OPEN.values():
+        asked.add(path)
     try:
         st = os.stat(path)
     except OSError:
