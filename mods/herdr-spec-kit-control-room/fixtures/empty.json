@@ -1,0 +1,27 @@
+{
+ "v": 1,
+ "run": {
+  "key": "demo",
+  "title": "Demo run",
+  "tasks_file": "/tmp/example/demo/plans/demo-tasks.md",
+  "spec": "/tmp/example/demo/specs/demo-spec.md",
+  "paused": false,
+  "pause_why": null,
+  "budget": {
+   "cap": null,
+   "spent": 0
+  },
+  "cost": 0,
+  "coordinator": {
+   "term": null,
+   "window_open": false
+  },
+  "live": false,
+  "changed_at": "2026-01-05T10:25:00Z",
+  "finished_at": null
+ },
+ "groups": [],
+ "tasks": [],
+ "needs_you": [],
+ "events": []
+}

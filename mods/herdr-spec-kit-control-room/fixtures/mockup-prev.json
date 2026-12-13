@@ -1,0 +1,176 @@
+{
+ "v": 1,
+ "run": {
+  "key": "demo",
+  "title": "Demo run",
+  "tasks_file": "/tmp/example/demo/plans/demo-tasks.md",
+  "spec": "/tmp/example/demo/specs/demo-spec.md",
+  "paused": false,
+  "pause_why": null,
+  "budget": {
+   "cap": 5.0,
+   "spent": 0.4
+  },
+  "cost": 0.5,
+  "coordinator": {
+   "term": "t1",
+   "window_open": true
+  },
+  "live": true,
+  "changed_at": "2026-01-05T10:16:00Z",
+  "finished_at": null
+ },
+ "groups": [
+  {
+   "worker": "W1",
+   "worktree": "/tmp/example/worktrees/demo-W1",
+   "branch": "demo/T1",
+   "pr": "https://github.com/example/repo/pull/87",
+   "pr_number": 87,
+   "pr_state": "merged"
+  }
+ ],
+ "tasks": [
+  {
+   "id": "T1",
+   "title": "Example task 1",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "done",
+   "worker": "W1",
+   "needs": [],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": "2026-01-05T10:01:00Z",
+   "ctx_pct": null,
+   "cost": 0.02,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "pass",
+     "cost": 0.02,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T2",
+   "title": "Example task 2",
+   "tier": "sonnet",
+   "effort": "medium",
+   "status": "done",
+   "worker": "W1",
+   "needs": [],
+   "pr": "https://github.com/example/repo/pull/87",
+   "pr_number": 87,
+   "pr_state": "merged",
+   "merge": "never",
+   "merged": "2026-01-05T10:15:00Z",
+   "verified": null,
+   "term": null,
+   "started": "2026-01-05T10:01:00Z",
+   "ctx_pct": null,
+   "cost": 0.11,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "sonnet",
+     "effort": "medium",
+     "result": "pass",
+     "cost": 0.11,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T3",
+   "title": "Example task 3",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "running",
+   "worker": null,
+   "needs": [
+    {
+     "id": "T1",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": "t103",
+   "started": "2026-01-05T10:20:00Z",
+   "ctx_pct": 23,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "running",
+     "cost": null,
+     "started": "2026-01-05T10:20:00Z",
+     "ended": null,
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T4",
+   "title": "Example task 4",
+   "tier": "sonnet",
+   "effort": "high",
+   "status": "pending",
+   "worker": null,
+   "needs": [
+    {
+     "id": "T2",
+     "at": "verified",
+     "met": false
+    },
+    {
+     "id": "T3",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  }
+ ],
+ "needs_you": [],
+ "events": []
+}

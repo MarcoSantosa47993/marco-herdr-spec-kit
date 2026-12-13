@@ -1,0 +1,121 @@
+// An `hsk report` (schema v 1) as graph data. Pure: no herdr or gpui-kit, so node --test covers it.
+
+const DONE = ["done", "accepted"];
+const FAILED = ["fail", "timeout", "exit"];
+
+const money = (dollars) => `$${dollars.toFixed(2)}`;
+const elapsed = (from, now) => {
+  const s = Math.max(0, Math.floor((now - Date.parse(from)) / 1000));
+  return `${Math.floor(s / 60)}m${s % 60}s`;
+};
+const unmet = (task) => task.needs.some((n) => !n.met);
+const edgeId = (need, task) => `${need.id}>${task.id}`;
+
+function statusLine(task, now, unlocked) {
+  if (DONE.includes(task.status)) {
+    if (task.merged && task.verified) return "merged + verified ✓";
+    return task.cost == null ? "done ✓" : `done ✓ (${money(task.cost)})`;
+  }
+  if (task.status === "running" && task.started) return `running ${elapsed(task.started, now)}`;
+  if (task.status === "pending" && unlocked.has(task.id) && !unmet(task)) return "unlocked!";
+  return task.status;
+}
+
+function color(task) {
+  if (DONE.includes(task.status)) return "teal";
+  if (task.status === "running") return "cyan";
+  if (task.status === "waiting") return "dim";
+  if (task.status === "blocked") return FAILED.includes(task.attempts.at(-1)?.result) ? "red" : "amber";
+  return "slate";
+}
+
+function node(task, now, unlocked) {
+  const agent = [task.tier, task.effort].filter(Boolean).join(":");
+  return {
+    id: task.id,
+    heading: [task.id, agent].filter(Boolean).join(" · "),
+    status: statusLine(task, now, unlocked),
+    color: color(task),
+    worker: task.worker,
+    task,
+  };
+}
+
+function group(g, tasks) {
+  const folder = g.worktree?.replace(/\/+$/, "").split("/").at(-1);
+  let label = [`worker ${g.worker}`, folder].filter(Boolean).join(" · ");
+  if (g.pr_number != null) label += ` & PR #${g.pr_number}`;
+  return { worker: g.worker, label, members: tasks.filter((t) => t.worker === g.worker).map((t) => t.id) };
+}
+
+/** {nodes, groups, edges, unsupported}. `unlocked` and `lit` are the ids diff() returned, for as long
+ *  as the view flags them; `now` is in ms. */
+export function graph(report, { now = Date.now(), unlocked = [], lit = [] } = {}) {
+  if (report.v !== 1) return { nodes: [], groups: [], edges: [], unsupported: true };
+  const flagged = new Set(unlocked);
+  const shining = new Set(lit);
+  const tasks = new Map(report.tasks.map((t) => [t.id, t]));
+  const edges = report.tasks.flatMap((task) =>
+    task.needs.filter((n) => tasks.has(n.id)).map((need) => {
+      const id = edgeId(need, task);
+      return {
+        id,
+        from: need.id,
+        to: task.id,
+        dashed: need.at != null,
+        label: need.at == null ? null : `@${need.at}`,
+        met: need.met,
+        lit: shining.has(id),
+        animated: task.status === "running" || shining.has(id),
+      };
+    }));
+  return {
+    nodes: report.tasks.map((t) => node(t, now, flagged)),
+    groups: report.groups.map((g) => group(g, report.tasks)),
+    edges,
+    unsupported: false,
+  };
+}
+
+/** What happened between two reports: {changed: task ids, unlocked: task ids, lit: edge ids}. */
+export function diff(prev, next) {
+  const out = { changed: [], unlocked: [], lit: [] };
+  if (prev?.v !== 1 || next?.v !== 1) return out;
+  const before = new Map(prev.tasks.map((t) => [t.id, t]));
+  for (const task of next.tasks) {
+    const old = before.get(task.id);
+    if (!old) continue;
+    if (old.status !== task.status) out.changed.push(task.id);
+    const was = new Map(old.needs.map((n) => [edgeId(n, task), n.met]));
+    const met = task.needs.filter((n) => n.met && was.get(edgeId(n, task)) === false);
+    out.lit.push(...met.map((n) => edgeId(n, task)));
+    if (met.length && task.status === "pending" && !unmet(task)) out.unlocked.push(task.id);
+  }
+  return out;
+}
+
+const inside = (path, folder) => path === folder || path.startsWith(`${folder}/`);
+const parent = (path) => path.slice(0, path.lastIndexOf("/"));
+const latest = (runs, key) => runs.reduce((a, b) => ((b[key] ?? "") > (a[key] ?? "") ? b : a));
+
+/** The run a space shows, or null. `terminals` and `panes` are shaped like Herdr's. */
+export function matchRun(space, runs, terminals, panes) {
+  const tabs = new Set(space.tabs.map((t) => t.id));
+  const mine = panes.filter((p) => tabs.has(p.tab));
+  const live = new Set(terminals.map((t) => t.address));
+  const here = new Set(mine.map((p) => p.terminal).filter((t) => live.has(t)));
+  const cwds = mine.map((p) => p.cwd).filter(Boolean);
+  const folders = (run) => [parent(parent(run.tasks_file)), ...run.repos, ...run.worktrees].filter(Boolean);
+  const rules = [
+    (run) => here.has(run.coordinator?.term),
+    (run) => run.terms.some((t) => here.has(t)),
+    (run) => folders(run).some((f) => cwds.some((c) => inside(c, f))),
+  ];
+  for (const rule of rules) {
+    const found = runs.filter(rule);
+    if (!found.length) continue;
+    const running = found.filter((r) => r.live);
+    return running.length ? latest(running, "changed_at") : latest(found, "finished_at");
+  }
+  return null;
+}
