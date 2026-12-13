@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { graph, diff, matchRun } from "../model.js";
+import { graph, diff, matchRun, pickRun, tabShown, MOD } from "../model.js";
 
 const load = (name) => JSON.parse(readFileSync(new URL(`../fixtures/${name}.json`, import.meta.url)));
 const FIXTURES = ["empty", "mockup", "mockup-prev", "30-task", "finished", "paused"];
@@ -129,4 +129,39 @@ test("among several matches the latest changed live run wins, then the latest fi
   const earlier = at("earlier", false, "2026-01-05T13:00:00Z", "2026-01-05T09:00:00Z");
   assert.equal(match([done, old, recent]), "recent");
   assert.equal(match([earlier, done]), "done");
+});
+
+test("a box shows its cost once: on its own line unless the status carries it", () => {
+  const costs = byId(graph(load("mockup")).nodes);
+  assert.equal(costs.T1.cost, null); // "done ✓ ($0.02)" has it
+  assert.equal(costs.T2.cost, "$0.11"); // "merged + verified ✓" does not
+  assert.equal(costs.T4.cost, null);
+});
+
+test("pickRun keeps the shown run while it is live, else takes the latest changed live one", () => {
+  const a = run("a", { live: false });
+  const b = run("b");
+  const c = run("c");
+  assert.equal(pickRun([a, b, c], null), b.tasks_file); // hsk runs lists the latest changed first
+  assert.equal(pickRun([b, c], c.tasks_file), c.tasks_file);
+  assert.equal(pickRun([a, b], a.tasks_file), b.tasks_file);
+  assert.equal(pickRun([a], a.tasks_file), a.tasks_file); // finished, and nothing else: stay on it
+  assert.equal(pickRun([a], null), null);
+  assert.equal(pickRun([], null), null);
+});
+
+test("tabShown is false only while the tab holding this copy is not the shown one", () => {
+  const open = [{ mod: MOD, tab: "tab1" }, { mod: MOD, tab: "tab2" }, { terminal: "t1", tab: "tab3" }];
+  assert.equal(tabShown(open, "tab1", "tab1"), true);
+  assert.equal(tabShown(open, "tab2", "tab1"), false); // the other copy shows, not this one
+  assert.equal(tabShown(open, "tab3", "tab1"), false);
+  assert.equal(tabShown(open, "tab2", null), true); // own tab unknown: any copy's tab
+  assert.equal(tabShown(open, "tab3", null), false);
+  assert.equal(tabShown(open, "tab2", "gone"), true); // the pane moved
+  assert.equal(tabShown([{ terminal: "t1", tab: "tab3" }], "tab3", null), true); // docked by a layout
+});
+
+test("a pane zoomed over this copy hides it", () => {
+  const panes = [{ mod: MOD, tab: "tab1", zoomed: false }, { terminal: "t1", tab: "tab1", zoomed: true }];
+  assert.equal(tabShown(panes, "tab1", "tab1"), false);
 });

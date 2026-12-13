@@ -1,5 +1,7 @@
 // An `hsk report` (schema v 1) as graph data. Pure: no herdr or gpui-kit, so node --test covers it.
 
+export const MOD = "herdr-spec-kit-control-room";
+
 const DONE = ["done", "accepted"];
 const FAILED = ["fail", "timeout", "exit"];
 
@@ -31,10 +33,13 @@ function color(task) {
 
 function node(task, now, unlocked) {
   const agent = [task.tier, task.effort].filter(Boolean).join(":");
+  const status = statusLine(task, now, unlocked);
+  const cost = task.cost == null ? null : money(task.cost);
   return {
     id: task.id,
     heading: [task.id, agent].filter(Boolean).join(" · "),
-    status: statusLine(task, now, unlocked),
+    status,
+    cost: cost && !status.includes(cost) ? cost : null,
     color: color(task),
     worker: task.worker,
     task,
@@ -118,4 +123,21 @@ export function matchRun(space, runs, terminals, panes) {
     return running.length ? latest(running, "changed_at") : latest(found, "finished_at");
   }
   return null;
+}
+
+/** The tasks file to show, from `hsk runs` (latest changed first): the shown run while it is live,
+ *  else the latest changed live one, else the shown run still (it has just finished), else null. */
+export function pickRun(runs, current) {
+  const live = runs.filter((r) => r.live);
+  if (live.some((r) => r.tasks_file === current)) return current;
+  return live[0]?.tasks_file ?? current;
+}
+
+/** Whether this copy's tab is the shown one. `tab` is the shown tab, `own` the tab this copy opened
+ *  in (null if unknown). A copy docked by a layout has no pane in panes(), so it counts as shown. */
+export function tabShown(panes, tab, own) {
+  const tabs = panes.filter((p) => p.mod === MOD).map((p) => p.tab);
+  if (!tabs.length) return true;
+  if (tabs.includes(own) ? tab !== own : !tabs.includes(tab)) return false;
+  return !panes.some((p) => p.tab === tab && p.zoomed && p.mod !== MOD);
 }
