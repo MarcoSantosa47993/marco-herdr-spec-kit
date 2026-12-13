@@ -42,8 +42,27 @@ function node(task, now, unlocked) {
     cost: cost && !status.includes(cost) ? cost : null,
     color: color(task),
     worker: task.worker,
+    pill: prPill(task),
     task,
   };
+}
+
+// The pill of a task with a PR. `url` is null unless it is a web address: `open` would run a file.
+function prPill(task) {
+  if (!task.pr) return null;
+  return {
+    label: task.pr_number == null ? "PR" : `PR #${task.pr_number}`,
+    url: /^https?:\/\//.test(task.pr) ? task.pr : null,
+  };
+}
+
+/** What a task's box offers: {term} of its live agent to peek at, else the {tip} to show instead.
+ *  `terminals` are Herdr's. */
+export function peekable(task, terminals) {
+  const live = terminals.some((t) => t.address === task.term && t.state !== "finished");
+  return live
+    ? { term: task.term, tip: null }
+    : { term: null, tip: task.last_handoff_line || "no handoff yet" };
 }
 
 function group(g, tasks) {
