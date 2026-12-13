@@ -525,10 +525,11 @@ export default class ControlRoom extends View {
 
   button(id, label, off, tooltip, onClick) {
     const t = theme();
-    return div().id(id).flex_none().px(10).py(3).rounded(6).bg(t.surface).border(1)
+    const button = div().id(id).px(10).py(3).rounded(6).bg(t.surface).border(1)
       .border_color(t.border).text_color(off ? t.dim : t.foreground).disabled(off).child(label)
-      .when(tooltip, (el) => el.tooltip(tooltip))
       .when(!off, (el) => el.cursor_pointer().on_click(onClick));
+    // The tooltip sits on a wrapper, so a disabled button cannot swallow the hover.
+    return div().flex_none().when(tooltip, (el) => el.tooltip(tooltip)).child(button);
   }
 
   // One row of the needs-you bar, with its confirm or answer line under it when open.
