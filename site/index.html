@@ -1686,6 +1686,7 @@ footer {
       <a href="#dag">Task Graph</a>
       <a href="#ledger">Cost Ledger</a>
       <a href="#scripts">Python Scripts</a>
+      <a href="#mod">Mod Recipe</a>
       <a href="https://herdr.dev" target="_blank" rel="noopener">Herdr ↗</a>
     </div>
 
@@ -2068,6 +2069,18 @@ footer {
         <p><code>tasks.py</code> and <code>hsk.py</code> are unit-tested against <code>tests/fake_hc.py</code> and checked against <code>hc</code> 0.1.18; pre-<code>hsk</code> live e2e runs exercised the retry ladder, <code>pr</code> gate, 2-round review, and <code>verify</code>.</p>
       </article>
     </div>
+  </section>
+
+  <!-- MOD RECIPE -->
+  <section class="wrap section-divider" id="mod" aria-labelledby="mod-heading">
+    <h2 id="mod-heading">Mod recipe: the control room.<br>Watch a run as a graph, read-only.</h2>
+    <p>The control room is a Herdr mod that draws one herdr-spec-kit run as a dependency graph in its own tab. It only reads the run; each button types one sentence into the coordinator.</p>
+    <ol>
+      <li>Install the plugin in Claude Code, then run <code>python3 &lt;plugin&gt;/skills/run/scripts/hsk.py mod install</code> once.</li>
+      <li>Open it: <code>herdr-app do tab.new '{"mod":"herdr-spec-kit-control-room"}'</code>.</li>
+      <li>Needs a running coordinator for the buttons. Requires <code>herdr-app</code>, <code>hc</code> and Python 3.9+.</li>
+    </ol>
+    <p>Full recipe and developer notes: <a href="https://github.com/craicoverflow/herdr-spec-kit/blob/main/docs/mod-recipe.md">docs/mod-recipe.md</a>.</p>
   </section>
 
   <!-- FINAL CTA -->
