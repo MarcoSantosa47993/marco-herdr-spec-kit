@@ -481,19 +481,8 @@ def verify_pr(tf, t):
     return t.get("pr") or tf.group(t)[-1].get("pr") or None
 
 
-def cmd_next(tf, merged):
-    if tf.status != "approved":
-        print("%s is not approved (status: %s); run plan first" % (tf.path, tf.status),
-              file=sys.stderr)
-        return 3
-    if tf.errors:
-        return fail_grammar(tf)
-    # `--merged` is recorded for good, so a later `next` without the flag still sees the merge.
-    stamp = now_utc().strftime(TIME_FMT)
-    for mid in sorted(merged):
-        if mid in tf.by_id and not tf.by_id[mid].get("merged"):
-            tf.update(mid, lambda ln: ln.get("merged") or ln.put("merged", stamp))
-            cleanup_merged_worktree(tf, tf.by_id[mid])
+def next_decision(tf, merged=()):
+    """What `next` decides, with no output, no writes and no git."""
     tasks = tf.tasks()
     status = {t.id: t.get("status") for t in tasks}
 
@@ -532,17 +521,43 @@ def cmd_next(tf, merged):
         state = "wait"
     else:
         state = "complete"
+    return {"state": state, "task": task, "running": running, "blocked": blocked, "waiting": waiting,
+            "unaccepted": ids("done"), "merge_pending": merge_pending, "verify_pending": verify_pending,
+            "merge_watch": watching, "pending": len(pending)}
+
+
+def next_state(tf, merged=()):
+    """running, blocked, ready, wait or complete; None for a tasks file that is not approved."""
+    if tf.status != "approved":
+        return None
+    return next_decision(tf, merged)["state"]
+
+
+def cmd_next(tf, merged):
+    if tf.status != "approved":
+        print("%s is not approved (status: %s); run plan first" % (tf.path, tf.status),
+              file=sys.stderr)
+        return 3
+    if tf.errors:
+        return fail_grammar(tf)
+    # `--merged` is recorded for good, so a later `next` without the flag still sees the merge.
+    stamp = now_utc().strftime(TIME_FMT)
+    for mid in sorted(merged):
+        if mid in tf.by_id and not tf.by_id[mid].get("merged"):
+            tf.update(mid, lambda ln: ln.get("merged") or ln.put("merged", stamp))
+            cleanup_merged_worktree(tf, tf.by_id[mid])
+    d = next_decision(tf, merged)
     emit({
-        "state": state,
-        "task": tf.obj(task) if task else None,
-        "running": running,
-        "blocked": blocked,
-        "waiting": waiting,
-        "unaccepted": ids("done"),
-        "merge_pending": merge_pending,
-        "verify_pending": verify_pending,
-        "merge_watch": watching,
-        "pending": len(pending),
+        "state": d["state"],
+        "task": tf.obj(d["task"]) if d["task"] else None,
+        "running": d["running"],
+        "blocked": d["blocked"],
+        "waiting": d["waiting"],
+        "unaccepted": d["unaccepted"],
+        "merge_pending": d["merge_pending"],
+        "verify_pending": d["verify_pending"],
+        "merge_watch": d["merge_watch"],
+        "pending": d["pending"],
         "inbox": read_inbox(tf),
     })
     return 0

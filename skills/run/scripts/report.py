@@ -21,11 +21,29 @@ def read_events(key):
     return ledger.read_lines(os.path.join(ledger.run_dir(key), "events.jsonl"))
 
 
-def changed_at(tf, events):
-    if events and events[-1].get("time"):
-        return events[-1]["time"]
+def file_time(tf):
     mtime = datetime.datetime.fromtimestamp(os.path.getmtime(tf.path), datetime.timezone.utc)
     return mtime.strftime(tasks.TIME_FMT)
+
+
+def changed_at(tf, events):
+    """The time of the run's latest event, else of the tasks file."""
+    return (events[-1].get("time") if events else None) or file_time(tf)
+
+
+def finished_at(tf, events):
+    try:
+        state = tasks.next_state(tf)
+    except tasks.Usage:  # a bad pr.toml: not known to be finished
+        return None
+    return changed_at(tf, events) if state == "complete" else None
+
+
+def pause_why(drive, paused):
+    # The key alone counts: a budget stop with nothing running records an empty list.
+    if "budget_blocked" in drive:
+        return "budget"
+    return "person" if paused else None
 
 
 def coordinator(key):
@@ -40,13 +58,17 @@ def run_info(tf, cfg, events):
     import driver
 
     key = tf.prefix
+    paused = os.path.exists(driver.pause_path(tf))
+    window = coordinator(key)
+    finished = finished_at(tf, events)
+    active = window["window_open"] or any(t.get("status") in ("running", "waiting") for t in tf.tasks())
     return {"key": key, "title": tf.frontmatter("title"), "tasks_file": tf.path,
-            "spec": tf.doc_path("specs", "-spec.md"), "paused": os.path.exists(driver.pause_path(tf)),
-            "pause_why": None,
+            "spec": tf.doc_path("specs", "-spec.md"), "paused": paused,
+            "pause_why": pause_why(ledger.read_drive(key), paused),
             "budget": {"cap": driver.run_cap(key, cfg), "spent": driver.run_spend(tf, cfg)},
             "cost": ledger.run_cost(key, cfg.billing())[0]["dollars"],
-            "coordinator": coordinator(key), "live": False, "changed_at": changed_at(tf, events),
-            "finished_at": None}
+            "coordinator": window, "live": active and finished is None, "changed_at": changed_at(tf, events),
+            "finished_at": finished}
 
 
 def pr_number(pr):
@@ -159,7 +181,44 @@ def task_list(tf, events):
     return out
 
 
+def item(kind, task, pr, since, question=None):
+    return {"kind": kind, "task": task, "pr": pr, "question": question, "since": since}
+
+
+def pr_items(tf, t, w, since):
+    """The merge and fix buttons of one task; none while its pr.toml is bad."""
+    pr, stage = t.get("pr") or None, w.get("stage")
+    out = []
+    try:
+        if pr and not t.get("merged") and stage == "done" and tasks.merge_settings(tf, t)[0] == "ask":
+            out.append(item("merge", t.id, pr, since))
+        if stage == "fix_needed" and int(w.get("fix_rounds") or 0) >= watch.fix_cap(tasks.pr_toml(tf, t)[0], w):
+            out.append(item("fix", t.id, pr, since))
+    except tasks.Usage:
+        pass
+    return out
+
+
+def needs_you(tf, events):
+    import driver
+
+    latest = {e.get("task"): e for e in events if e.get("task")}
+    out = []
+    for t in tf.tasks():
+        w = watch.read_sidecar(tf, t)
+        event = latest.get(t.id, {})
+        since = event.get("time") or w.get("polled_at") or file_time(tf)
+        out.extend(pr_items(tf, t, w, since))
+        if t.get("status") == "blocked":
+            question = last_handoff_line(tf, t) or event.get("why") or None
+            out.append(item("answer", t.id, t.get("pr") or None, since, question))
+    if os.path.exists(driver.pause_path(tf)) or "budget_blocked" in ledger.read_drive(tf.prefix):
+        stops = [e.get("time") for e in events if e.get("event") in ("paused", "budget_cap", "budget_blocked")]
+        out.append(item("resume", None, None, (stops[-1] if stops else None) or file_time(tf)))
+    return sorted(out, key=lambda x: x["since"])
+
+
 def build(tf, cfg):
     events = read_events(tf.prefix)
     return {"v": VERSION, "run": run_info(tf, cfg, events), "groups": groups(tf), "tasks": task_list(tf, events),
-            "needs_you": [], "events": events[-EVENTS:][::-1]}
+            "needs_you": needs_you(tf, events), "events": events[-EVENTS:][::-1]}

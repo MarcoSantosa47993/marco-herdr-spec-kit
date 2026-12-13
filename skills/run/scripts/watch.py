@@ -241,6 +241,11 @@ def sidecar_path(tf, t):
     return os.path.join(os.path.dirname(tf.handoff_path(t)), ".%s.watch.json" % t.id)
 
 
+def fix_cap(settings, w):
+    """The fix rounds a task may use: pr.toml's cap plus those the person granted (sidecar w)."""
+    return settings["checks"]["max_fix_rounds"] + int(w.get("extra_fix_rounds") or 0)
+
+
 def read_sidecar(tf, t):
     w = tasks.read_json(sidecar_path(tf, t))
     return w if isinstance(w, dict) else {}

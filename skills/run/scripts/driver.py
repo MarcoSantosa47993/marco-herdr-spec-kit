@@ -484,7 +484,7 @@ def fix(path, tid, cfg, yes=False):
     custom_blocks = fix_instructions(tf, settings, toml_path, event.get("event"), {
         "pr": pr, "head_sha": sha, "branch": branch, "task": tid, "repo": repo_abs, "tasks_file": tf.path})
     rounds = int(w.get("fix_rounds") or 0)
-    allowed = settings["checks"]["max_fix_rounds"] + int(w.get("extra_fix_rounds") or 0)
+    allowed = watch.fix_cap(settings, w)
     if rounds >= allowed and not yes:
         hsk.tset(path, tid, status="blocked")
         log(key, tid, by="fix", status="blocked", was=status, why="fix_round_cap", rounds=rounds)

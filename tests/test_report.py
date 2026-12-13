@@ -200,13 +200,12 @@ class Report(ReportCase):
         self.assertEqual((run["key"], run["title"], run["tasks_file"]), ("p", "T", self.tasks))
         self.assertEqual(run["spec"], os.path.join(self.spec_dir, "specs", "p-spec.md"))
         self.assertEqual((run["paused"], run["pause_why"], run["live"], run["finished_at"]),
-                         (False, None, False, None))
+                         (False, None, True, None))
         self.assertEqual(run["coordinator"], {"term": "t2", "window_open": True})
         self.assertEqual(run["budget"]["cap"], 10)
         self.assertGreater(run["budget"]["spent"], 0)
         self.assertGreater(run["cost"], 0)
         self.assertEqual(run["changed_at"], "2026-12-01T10:54:00Z")
-        self.assertEqual(out["needs_you"], [])
         write(os.path.join(self.plans, ".p.pause"), "x\n")
         self.assertTrue(self.report()["run"]["paused"])
 
@@ -309,6 +308,166 @@ class ReadOnly(ReportCase):
         self.report(env={"PATH": shims + os.pathsep + self.e.env["PATH"]})
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(os.path.exists(log))
+
+PASSED_LINE = "repo . · tier haiku · effort low · gate pr · status done"
+
+
+class StateCase(ReportCase):
+    """One task per test, with the state each rule reads written by the test."""
+
+    def task_lines(self, *extra):
+        self.tasksfile(["repo . · tier haiku · effort low · gate pr · " + x for x in extra])
+        os.utime(self.tasks, (0, 0))
+
+    def pr_toml(self, policy="ask", rounds=2):
+        write(os.path.join(self.e.root, "xdg", "herdr-spec-kit", "gates", "pr.toml"),
+              '[merge]\npolicy = "%s"\n\n[checks]\nmax_fix_rounds = %d\n' % (policy, rounds))
+
+    def sidecar(self, n, **kw):
+        write(os.path.join(self.handoffs, ".T%d.watch.json" % n), json.dumps(kw))
+
+    def events(self, *lines):
+        write(self.state_path("runs", "p", "events.jsonl"), "".join(json.dumps(x) + "\n" for x in lines))
+
+    def drive(self, **kw):
+        write(self.state_path("runs", "p", "drive.json"), json.dumps(kw))
+
+    def pause(self):
+        write(os.path.join(self.plans, ".p.pause"), "x\n")
+
+    def windows(self, *records):
+        write(self.state_path("runs", "p", "sessions.jsonl"), "".join(json.dumps(x) + "\n" for x in records))
+
+    def items(self):
+        return self.report()["needs_you"]
+
+    def kinds(self):
+        return [(x["kind"], x["task"]) for x in self.items()]
+
+
+EPOCH = "1970-01-01T00:00:00Z"
+NINE = "2026-12-01T09:00:00Z"
+TEN = "2026-12-01T10:00:00Z"
+
+
+class NeedsYou(StateCase):
+    def test_merge_when_done_and_the_policy_asks(self):
+        self.task_lines("status done · merge ask · pr " + PR)
+        self.pr_toml()
+        self.assertEqual(self.items(), [])
+        self.sidecar(1, stage="done")
+        self.assertEqual(self.items(), [{"kind": "merge", "task": "T1", "pr": PR, "question": None, "since": EPOCH}])
+        self.pr_toml(policy="never")
+        self.assertEqual(self.items(), [])
+        self.pr_toml()
+        self.task_lines("status done · merge ask · merged %s · pr %s" % (NINE, PR))
+        self.assertEqual(self.items(), [])
+
+    def test_fix_once_the_round_cap_is_reached(self):
+        self.task_lines("status waiting · pr " + PR)
+        self.pr_toml(rounds=2)
+        self.sidecar(1, stage="fix_needed", fix_rounds=1)
+        self.assertEqual(self.items(), [])
+        self.sidecar(1, stage="fix_needed", fix_rounds=2)
+        self.assertEqual(self.items(), [{"kind": "fix", "task": "T1", "pr": PR, "question": None, "since": EPOCH}])
+        self.sidecar(1, stage="fix_needed", fix_rounds=2, extra_fix_rounds=1)
+        self.assertEqual(self.items(), [])
+        self.sidecar(1, stage="fix_needed", fix_rounds=3, extra_fix_rounds=1)
+        self.assertEqual(self.kinds(), [("fix", "T1")])
+
+    def test_answer_asks_the_handoffs_last_line(self):
+        self.task_lines("status blocked")
+        write(os.path.join(self.handoffs, "T1.md"), "# T1 handoff\nWhich region?\n")
+        self.events({"time": NINE, "task": "T1", "why": "from the event"})
+        self.assertEqual(self.items(), [{"kind": "answer", "task": "T1", "pr": None, "question": "Which region?",
+                                         "since": NINE}])
+
+    def test_answer_falls_back_to_the_latest_events_why(self):
+        self.task_lines("status blocked")
+        self.assertEqual(self.items()[0]["question"], None)
+        self.events({"time": NINE, "task": "T1", "why": "old"}, {"time": TEN, "task": "T1", "why": "git refused"},
+                    {"time": TEN, "task": "T2", "why": "other"})
+        self.assertEqual(self.items()[0]["question"], "git refused")
+
+    def test_resume_when_paused(self):
+        self.task_lines("status pending")
+        self.pause()
+        self.events({"time": NINE, "event": "paused"}, {"time": TEN, "event": "resumed"})
+        self.assertEqual(self.items(), [{"kind": "resume", "task": None, "pr": None, "question": None,
+                                         "since": NINE}])
+
+    def test_resume_when_budget_blocked_even_with_no_task_to_unblock(self):
+        self.task_lines("status pending")
+        self.drive(budget_blocked=[])
+        self.events({"time": NINE, "event": "paused"}, {"time": TEN, "event": "budget_cap"})
+        self.assertEqual([(x["kind"], x["since"]) for x in self.items()], [("resume", TEN)])
+
+    def test_since_is_the_event_then_polled_at_then_the_mtime(self):
+        self.task_lines("status blocked")
+        self.assertEqual(self.items()[0]["since"], EPOCH)
+        self.sidecar(1, polled_at=NINE)
+        self.assertEqual(self.items()[0]["since"], NINE)
+        self.events({"time": TEN, "task": "T1"})
+        self.assertEqual(self.items()[0]["since"], TEN)
+
+    def test_oldest_first(self):
+        self.task_lines("status blocked", "status blocked")
+        self.pause()
+        self.events({"time": TEN, "task": "T1"}, {"time": NINE, "task": "T2"},
+                    {"time": "2026-12-01T09:30:00Z", "event": "paused"})
+        self.assertEqual(self.kinds(), [("answer", "T2"), ("resume", None), ("answer", "T1")])
+
+    def test_a_bad_pr_toml_skips_merge_and_fix_only(self):
+        self.task_lines("status blocked · pr " + PR)
+        self.sidecar(1, stage="fix_needed", fix_rounds=9)
+        write(os.path.join(self.e.root, "xdg", "herdr-spec-kit", "gates", "pr.toml"), "[nope]\n")
+        out = self.report()
+        self.assertEqual([x["kind"] for x in out["needs_you"]], ["answer"])
+        self.assertIsNone(out["run"]["finished_at"])
+        self.task_lines("status done · pr " + PR)  # here next_state needs the pr.toml
+        self.assertIsNone(self.report()["run"]["finished_at"])
+
+
+class RunState(StateCase):
+    def run_info(self):
+        return self.report()["run"]
+
+    def test_pause_why_person_then_budget(self):
+        self.task_lines("status pending")
+        self.assertIsNone(self.run_info()["pause_why"])
+        self.pause()
+        self.assertEqual(self.run_info()["pause_why"], "person")
+        self.drive(budget_blocked=["T1"])
+        self.assertEqual(self.run_info()["pause_why"], "budget")
+
+    def test_finished_at_only_when_every_task_is_done(self):
+        self.task_lines("status done", "status pending")
+        self.assertIsNone(self.run_info()["finished_at"])
+        self.task_lines("status done", "status accepted")
+        self.assertEqual(self.run_info()["finished_at"], EPOCH)
+        self.events({"time": NINE}, {"time": TEN})
+        self.assertEqual(self.run_info()["finished_at"], TEN)
+
+    def test_window_open_follows_the_windows(self):
+        self.task_lines("status pending")
+        opened = {"role": "coordinator", "session": COORD, "since": NINE, "until": None}
+        self.windows(opened)
+        self.assertTrue(self.run_info()["coordinator"]["window_open"])
+        self.windows(opened, {"role": "coordinator", "session": COORD, "until": TEN, "close": True})
+        self.assertFalse(self.run_info()["coordinator"]["window_open"])
+
+    def test_live_with_an_open_window_or_a_running_or_waiting_task_until_finished(self):
+        self.task_lines("status pending")
+        self.assertFalse(self.run_info()["live"])
+        for status in ("running", "waiting"):
+            self.task_lines("status " + status)
+            self.assertTrue(self.run_info()["live"], status)
+        window = {"role": "coordinator", "session": COORD, "since": NINE, "until": None}
+        self.windows(window)
+        self.task_lines("status pending")
+        self.assertTrue(self.run_info()["live"])
+        self.task_lines("status done")
+        self.assertFalse(self.run_info()["live"])
 
 
 if __name__ == "__main__":
