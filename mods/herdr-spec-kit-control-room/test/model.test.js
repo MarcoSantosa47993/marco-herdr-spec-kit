@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { graph, diff, matchRun, others, timeAgo, tabShown, MOD } from "../model.js";
+import { graph, diff, matchRun, others, timeAgo, tabShown, peekable, MOD } from "../model.js";
 
 const load = (name) => JSON.parse(readFileSync(new URL(`../fixtures/${name}.json`, import.meta.url)));
 const FIXTURES = ["empty", "mockup", "mockup-prev", "30-task", "finished", "paused"];
@@ -183,4 +183,27 @@ test("tabShown is false only while the tab holding this copy is not the shown on
 test("a pane zoomed over this copy hides it", () => {
   const panes = [{ mod: MOD, tab: "tab1", zoomed: false }, { terminal: "t1", tab: "tab1", zoomed: true }];
   assert.equal(tabShown(panes, "tab1", "tab1"), false);
+});
+
+test("a task with a live terminal is peeked at, and has no tooltip", () => {
+  const task = { term: "t2", last_handoff_line: "did a thing" };
+  assert.deepEqual(peekable(task, [{ address: "t2", state: "live" }]), { term: "t2", tip: null });
+});
+
+test("a task with no live agent shows its last handoff line, or that there is none", () => {
+  const task = { term: "t2", last_handoff_line: "**Noticed but not done:** nothing" };
+  const stands = { term: null, tip: "**Noticed but not done:** nothing" };
+  assert.deepEqual(peekable(task, []), stands);
+  assert.deepEqual(peekable(task, [{ address: "t2", state: "finished" }]), stands);
+  assert.deepEqual(peekable({ term: null, last_handoff_line: null }, [{ address: "t2" }]),
+    { term: null, tip: "no handoff yet" });
+});
+
+test("a task with a PR has a pill, which opens only a web address", () => {
+  const pill = (pr, pr_number) => graph({ v: 1, groups: [], tasks:
+    [{ id: "T1", status: "done", needs: [], attempts: [], pr, pr_number }] }).nodes[0].pill;
+  const url = "https://github.com/example/repo/pull/87";
+  assert.deepEqual(pill(url, 87), { label: "PR #87", url });
+  assert.deepEqual(pill("/tmp/example/run.command", null), { label: "PR", url: null });
+  assert.equal(pill(null, null), null);
 });

@@ -42,8 +42,27 @@ function node(task, now, unlocked) {
     cost: cost && !status.includes(cost) ? cost : null,
     color: color(task),
     worker: task.worker,
+    pill: prPill(task),
     task,
   };
+}
+
+// The pill of a task with a PR. `url` is null unless it is a web address: `open` would run a file.
+function prPill(task) {
+  if (!task.pr) return null;
+  return {
+    label: task.pr_number == null ? "PR" : `PR #${task.pr_number}`,
+    url: /^https?:\/\//.test(task.pr) ? task.pr : null,
+  };
+}
+
+/** What a task's box offers: {term} of its live agent to peek at, else the {tip} to show instead.
+ *  `terminals` are Herdr's. */
+export function peekable(task, terminals) {
+  const live = terminals.some((t) => t.address === task.term && t.state !== "finished");
+  return live
+    ? { term: task.term, tip: null }
+    : { term: null, tip: task.last_handoff_line || "no handoff yet" };
 }
 
 function group(g, tasks) {
@@ -203,6 +222,98 @@ export function timeAgo(iso, now) {
   if (minutes < 60) return `${minutes}m ago`;
   if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
   return `${Math.floor(minutes / 1440)}d ago`;
+}
+
+// ---- needs you: what waits on the person, and the one sentence each button sends the coordinator
+
+export const NOT_RUNNING = "Start the coordinator to act on this run.";
+
+const BUTTONS = { merge: "Merge", fix: "Fix", answer: "Answer", resume: "Resume", show: "Show agent" };
+
+/** What `item` sends, or null for nothing. `text` is the person's answer. */
+export function sentence(item, text) {
+  const { kind, task, pr_number } = item;
+  if (kind === "merge") return pr_number == null ? null : `Merge ${task}'s PR #${pr_number}.`;
+  if (kind === "fix") return `${task}: send the code-review findings back to the worker and fix them.`;
+  if (kind === "resume") return "Resume the run.";
+  const answer = kind === "answer" ? text?.trim() : "";
+  return answer ? `Answer for ${task}: ${answer}` : null;
+}
+
+/** A needs-you item's identity: the report's `since` moves, so it is no part of it. */
+export function rowKey(file, { kind, task }) {
+  return `${file}|${kind}:${task ?? ""}`;
+}
+
+/** `sent` without the items of `file` that the report no longer lists. */
+export function pruneSent(sent, file, needsYou) {
+  const listed = new Set(needsYou.map((item) => rowKey(file, item)));
+  return Object.fromEntries(Object.entries(sent)
+    .filter(([key]) => !key.startsWith(`${file}|`) || listed.has(key)));
+}
+
+function described(item, report) {
+  const { kind, task, question, pr_number } = item;
+  if (kind === "merge") return `${task} · PR #${pr_number} is ready to merge`;
+  if (kind === "fix") return `${task} · the PR still fails its checks`;
+  if (kind === "answer") return question ? `${task} asks: ${question}` : `${task} is blocked`;
+  if (kind === "show") return `${task} waits at a permission dialog`;
+  return report.run.pause_why === "budget" ? "The budget cap paused the run" : "The run is paused";
+}
+
+// One row per terminal Herdr calls blocked, unless the report already lists its task. Read from
+// terminals(), not agents(): workers are sub-agents with no pane, which agents() leaves out.
+function dialogs(report, terminals) {
+  const blocked = new Map(terminals.filter((t) => t.status === "blocked" && t.state !== "finished")
+    .map((t) => [t.address, t]));
+  const listed = new Set(report.needs_you.map((item) => item.task));
+  const holder = new Map(); // a worker's tasks share its terminal: the running one, else the last
+  for (const task of report.tasks) {
+    if (!blocked.has(task.term) || holder.get(task.term)?.status === "running") continue;
+    holder.set(task.term, task);
+  }
+  return [...holder.values()].filter((task) => !listed.has(task.id)).map((task) =>
+    ({ kind: "show", task: task.id, term: task.term, since: blocked.get(task.term).status_ms }));
+}
+
+const millis = (since) => (typeof since === "string" ? Date.parse(since) : since ?? Infinity);
+
+/** {live, rows}: whether the coordinator can be told anything, and the bar's rows, oldest first.
+ *  `terminals` are Herdr's; `sent` is {rowKey: {pending} | {at} | {error}}. */
+export function needsRows(report, { terminals, sent = {}, file }) {
+  if (report?.v !== 1) return { live: false, rows: [] };
+  const { term, window_open } = report.run.coordinator ?? {};
+  const live = window_open === true && terminals.some((t) => t.address === term);
+  const tasks = new Map(report.tasks.map((t) => [t.id, t]));
+  const rows = [...report.needs_you, ...dialogs(report, terminals)]
+    .sort((a, b) => millis(a.since) - millis(b.since))
+    .map((found) => {
+      const item = { ...found, pr_number: tasks.get(found.task)?.pr_number ?? null };
+      const key = rowKey(file, item);
+      const acts = item.kind !== "show";
+      const was = acts ? sent[key] : undefined;
+      return {
+        ...item,
+        key,
+        button: BUTTONS[item.kind],
+        text: described(item, report),
+        sent: was ?? null,
+        disabled: acts && (!live || Boolean(was?.pending || was?.at)),
+        tooltip: acts && !live ? NOT_RUNNING : null,
+      };
+    });
+  return { live, rows };
+}
+
+/** Sends `text` to terminal `term`: {at} when it went, else {error}. `hc` is Herdr's. */
+export async function deliver(hc, term, text, now = Date.now) {
+  try {
+    const r = await hc(["send", term, "--", text]);
+    if (r.code === 0) return { at: now() };
+    return { error: r.stderr.trim().split("\n").at(-1) || `hc send exited ${r.code}` };
+  } catch (e) {
+    return { error: String(e?.message ?? e) };
+  }
 }
 
 /** Whether this copy's tab is the shown one. `tab` is the shown tab, `own` the tab this copy opened

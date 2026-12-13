@@ -1,5 +1,7 @@
-// The control room: one herdr-spec-kit run as a dependency graph, in a Herdr tab. It only reads,
-// through `hsk runs` and `hsk report`. `hsk mod install` links this folder into Herdr.
+// The control room: one herdr-spec-kit run as a dependency graph, in a Herdr tab. It reads through
+// `hsk runs` and `hsk report`, and never acts on the run: a needs-you button only types one fixed
+// sentence into the coordinator's terminal. A click on a task peeks at its agent over the tab, so the
+// selected tab never changes. `hsk mod install` links this folder into Herdr.
 //
 // It shows the focused space's run. The header switches to another live run, until focus moves to
 // another space.
@@ -9,15 +11,15 @@
 // panning, to measure the frame budget.
 
 import { View, div, PathBuilder } from "gpui-kit";
-import { v_flex } from "gpui-base";
+import { v_flex, InputState, Input } from "gpui-base";
 import { fps_monitor } from "gpui-fps";
 import {
-  exec, readTextFile, home, window as appWindow, checking, theme, settings, fonts, panes, focused,
-  spaces, terminals, props,
+  exec, hc, readTextFile, home, window as appWindow, checking, theme, settings, fonts, panes, focused,
+  spaces, terminals, props, run, notify,
 } from "herdr";
 import {
   MOD, graph, diff, matchRun, others, timeAgo, tabShown, hold, heldFlags, recount, costsAt, crossfade,
-  FLAG_MS,
+  FLAG_MS, needsRows, rowKey, pruneSent, sentence, deliver, peekable,
 } from "./model.js";
 import { layout, BOX, fit, zoomAt } from "./layout.js";
 import { edgePath, strokePoints, dashPhase, DASH, PILL } from "./edges.js";
@@ -88,6 +90,8 @@ export default class ControlRoom extends View {
     const given = props() ?? {};
     this.forget();
     this.report = null;
+    this.sent = {}; // needs-you rows sent or sending, by rowKey
+    this.open = null; // {key, input?}: the row asking to confirm a merge, or for an answer
     this.scene = null; // what render draws, built by refresh()
     this.flowing = 0; // edges with moving dashes
     this.counting = false; // a cost is counting up
@@ -97,6 +101,7 @@ export default class ControlRoom extends View {
     this.manual = null; // the view after a pan or zoom; null follows fit
     this.size = null;
     this.drag = null;
+    this.panned = false; // the press now down has moved the view, so it is no click
     this.font = fonts().includes("IBM Plex Mono") ? "IBM Plex Mono" : settings().font_family;
     this.runs = null; // `hsk runs`, once read
     this.space = undefined; // the focused space's id
@@ -144,6 +149,7 @@ export default class ControlRoom extends View {
 
   // Drops the last run's report, so it never shows as this one's.
   switchTo(file) {
+    this.close();
     this.file = file;
     this.report = null;
     this.message = file ? null : NO_RUN;
@@ -257,6 +263,73 @@ export default class ControlRoom extends View {
     }
     this.report = report;
     this.message = null;
+    if (report.v !== 1) return;
+    this.sent = pruneSent(this.sent, this.file, report.needs_you);
+    const listed = report.needs_you.map((item) => rowKey(this.file, item));
+    if (this.open && !listed.includes(this.open.key)) this.close();
+  }
+
+  // ---- needs you
+
+  needs() {
+    return needsRows(this.report, { terminals: terminals(), sent: this.sent, file: this.file });
+  }
+
+  close() {
+    this.open?.input?.release();
+    this.open = null;
+  }
+
+  // A button's press: Merge and Answer ask first.
+  press(row, cx) {
+    if (row.kind === "show") return this.peek(row.term);
+    if (row.kind !== "merge" && row.kind !== "answer") return this.send(row.key, cx);
+    this.close();
+    this.open = { key: row.key };
+    if (row.kind === "answer") {
+      // A failed send's words come back to try again.
+      const input = InputState.new(
+        { placeholder: `Answer for ${row.task}`, value: row.sent?.draft ?? "" });
+      input.on("submit", (_e, cx) => this.send(row.key, cx));
+      input.focus();
+      this.open.input = input;
+    }
+    cx.notify();
+  }
+
+  // Types the row's sentence into the coordinator's terminal, if the row still allows it.
+  send(key, cx) {
+    const row = this.needs().rows.find((r) => r.key === key);
+    if (!row || row.disabled) return;
+    const draft = this.open?.key === key ? this.open.input?.value() : undefined;
+    const text = sentence(row, draft);
+    if (text == null) return;
+    const { term } = this.report.run.coordinator;
+    this.close();
+    this.sent[key] = { pending: true };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const result = await deliver(hc, term, text);
+      this.sent[key] = result.error ? { ...result, draft } : result;
+      cx.notify();
+    });
+  }
+
+  // ---- jumps: an agent is peeked at over this tab, never focused
+
+  peek(term) {
+    run("terminal.peek", { terminal: term });
+  }
+
+  openPr(url, cx) {
+    cx.spawn(async () => {
+      try {
+        const r = await exec("open", [url]);
+        if (r.code !== 0) throw new Error(r.stderr.trim() || `open exited ${r.code}`);
+      } catch (e) {
+        notify({ title: "Could not open the PR", body: String(e?.message ?? e), level: "error" });
+      }
+    });
   }
 
   // ---- motion
@@ -375,6 +448,7 @@ export default class ControlRoom extends View {
     }
     const at = unzoom(e.position);
     const { from, view } = this.drag;
+    if (Math.hypot(at.x - from.x, at.y - from.y) > 3) this.panned = true;
     this.manual = { ...view, x: view.x + at.x - from.x, y: view.y + at.y - from.y };
     this.redraw(cx);
   }
@@ -404,13 +478,24 @@ export default class ControlRoom extends View {
       .text_color(this.scene.finished ? SITE.dim : SITE.sky).child(edge.label);
   }
 
-  box(node, at, view) {
+  // The PR's pill, in the box's corner. Its press stays here: no pan, and no peek.
+  prPill({ label, url }, z) {
+    return div().id("pr").absolute().bottom(6 * z).right(8 * z).px(5 * z).rounded(5 * z)
+      .bg(SITE.panel).border(1).border_color(SITE.line).text_size(10.5 * z).line_height(`${14 * z}px`)
+      .text_color(this.scene.finished ? SITE.dim : SITE.sky).child(label)
+      .when(url, (el) => el.cursor_pointer()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); this.openPr(url, cx); }));
+  }
+
+  box(node, at, view, live) {
     const z = view.zoom;
     const t = theme();
     const dark = settings().dark !== false;
     const fg = this.scene.finished ? SITE.dim : dark ? t.foreground : SITE.fg;
     const dim = dark ? t.muted : SITE.dim;
     const id = `${this.report.run?.key}-${node.id}`;
+    const { term, tip } = peekable(node.task, live);
     const tint = this.tints[node.id];
     const whole = () => block(0, 0, BOX.w * z, BOX.h * z).rounded(10 * z);
     const [border, fill, width] = STATUS[tint.base];
@@ -419,6 +504,8 @@ export default class ControlRoom extends View {
     const fading = (el, part) =>
       el.id(`${id}-${part}`).opacity(tint.top ? 1 : 0).transition("opacity", EASE);
     return block(view.x + at.x * z, view.y + at.y * z, BOX.w * z, BOX.h * z).id(id)
+      .when(term, (el) => el.cursor_pointer().on_click(() => { if (!this.panned) this.peek(term); }))
+      .when(tip, (el) => el.tooltip(tip))
       .child(whole().border(width * z).border_color(border).bg(fill))
       // The new fill stops inside its border: GPUI paints a faded fill under the border too, which
       // darkens it half-way.
@@ -431,7 +518,8 @@ export default class ControlRoom extends View {
         .when(node.cost, (el) => el.child(line(node.cost, 11, dim, z))))
       .when(node.task.status === "running", (el) => el.child(div().absolute()
         .top(8 * z).right(10 * z).text_size(12 * z).line_height(`${16 * z}px`)
-        .text_color(SITE.sky).frames(SPIN, 90)));
+        .text_color(SITE.sky).frames(SPIN, 90)))
+      .when(node.pill, (el) => el.child(this.prPill(node.pill, z)));
   }
 
   notice(g) {
@@ -440,18 +528,22 @@ export default class ControlRoom extends View {
     return this.message ?? (g ? null : "Loading…");
   }
 
-  // The other live runs, each a chip to show it, with what it needs of the person.
-  header() {
+  // The run's title, whether its coordinator listens, and the other live runs, each a chip to show
+  // it, with what it needs of the person.
+  header(live) {
     const t = theme();
     const { finished } = this.scene ?? {};
     const rest = others(this.runs ?? [], this.file);
-    if (!finished && !rest.length) return null;
+    const deaf = this.report?.v === 1 && !live;
+    if (!finished && !rest.length && !deaf) return null;
     return div().flex().flex_wrap().items_center().gap(8).w_full().px(12).py(6)
       .border_b(1).border_color(t.border).text_size(12)
       .when(this.report?.run, (el) => el.child(div().font_weight(600).text_color(t.foreground)
         .child(this.report.run.title || this.report.run.key)))
       .when(finished, (el) => el.child(div().text_color(t.muted)
         .child(`finished ${timeAgo(finished, Date.now())}`)))
+      .when(deaf, (el) => el.child(div().px(8).py(2).rounded(6).bg(STATUS.amber[0])
+        .text_color(SITE.box).font_weight(600).child("coordinator not running")))
       .when(rest.length, (el) => el.child(div().ml_auto().text_color(t.muted).child("Other runs")))
       .children(rest.map((run) => div().id(`run-${run.tasks_file}`).flex().items_center().gap(6)
         .px(8).py(2).rounded(6).bg(t.surface).border(1).border_color(t.border).cursor_pointer()
@@ -459,6 +551,61 @@ export default class ControlRoom extends View {
         .when(run.needs_you > 0, (el) => el.child(div().px(5).rounded(8).bg(STATUS.amber[0])
           .text_color(SITE.box).font_weight(600).child(String(run.needs_you))))
         .on_click((_e, cx) => this.choose(run.tasks_file, cx))));
+  }
+
+  button(id, label, off, tooltip, onClick) {
+    const t = theme();
+    const button = div().id(id).px(10).py(3).rounded(6).bg(t.surface).border(1)
+      .border_color(t.border).text_color(off ? t.dim : t.foreground).disabled(off).child(label)
+      .when(!off, (el) => el.cursor_pointer().on_click(onClick));
+    // The tooltip sits on a wrapper, so a disabled button cannot swallow the hover.
+    return div().flex_none().when(tooltip, (el) => el.tooltip(tooltip)).child(button);
+  }
+
+  // One row of the needs-you bar, with its confirm or answer line under it when open.
+  needRow(row) {
+    const t = theme();
+    const { sent, key } = row;
+    const open = this.open?.key === key && !row.disabled ? this.open : null;
+    const note = sent?.pending ? "sending…"
+      : sent?.at ? `sent ${new Date(sent.at).toTimeString().slice(0, 5)}` : null;
+    const line = () => div().flex().items_center().gap(8).w_full();
+    const cancel = () => this.button(`cancel-${key}`, "Cancel", false, null,
+      (_e, cx) => { this.close(); cx.notify(); });
+    const go = (label) => this.button(`go-${key}`, label, false, null,
+      (_e, cx) => this.send(key, cx));
+    return v_flex().w_full().gap(4).py(3)
+      .child(line()
+        .child(div().flex_1().min_w(0).truncate()
+          .text_color(sent?.at ? t.dim : t.foreground).child(row.text))
+        .when(note, (el) => el.child(div().flex_none().text_color(t.dim).child(note)))
+        .child(this.button(`need-${key}`, row.button, row.disabled, row.tooltip,
+          (_e, cx) => this.press(row, cx))))
+      .when(sent?.error, (el) => el.child(div().w_full().text_color(STATUS.red[0])
+        .child(`Not sent: ${sent.error}`)))
+      .when(open && !open.input, (el) => el.child(line().justify_end()
+        .child(div().text_color(t.muted).child(`Send "${sentence(row)}"?`))
+        .child(cancel())
+        .child(go("Confirm merge"))))
+      .when(open?.input, (el) => el.child(line()
+        .on_key_down((e, cx) => {
+          if (e.key !== "escape") return;
+          this.close();
+          cx.notify();
+          cx.stop_propagation();
+        })
+        .child(Input.new(open.input).flex_1().min_w(0).px(8).py(3).rounded(6).border(1)
+          .border_color(t.border).bg(t.background).text_color(t.foreground))
+        .child(cancel())
+        .child(go("Send"))));
+  }
+
+  needsBar(rows) {
+    if (!rows.length) return null;
+    const t = theme();
+    return v_flex().id("needs-you").w_full().flex_none().max_h(220).overflow_y_scroll()
+      .px(12).py(3).border_b(1).border_color(t.border).text_size(12)
+      .children(rows.map((row) => this.needRow(row)));
   }
 
   // Herdr's live data redraws the tab, so a change of space or of its terminals shows here.
@@ -476,9 +623,12 @@ export default class ControlRoom extends View {
 
   render(cx) {
     this.watchSpace(cx);
-    const header = this.header();
+    const { live, rows } = this.needs();
+    const header = this.header(live);
+    const bar = this.needsBar(rows);
     return v_flex().size_full().bg(theme().background).font_family(this.font)
       .when(header, (el) => el.child(header))
+      .when(bar, (el) => el.child(bar))
       .child(div().flex_1().w_full().min_h(0).child(this.canvas()));
   }
 
@@ -487,6 +637,7 @@ export default class ControlRoom extends View {
     const { g = null, placed = null, paths = [] } = this.scene ?? {};
     const view = this.view();
     const notice = this.notice(g);
+    const live = terminals();
     return div().id("canvas").relative().size_full().overflow_hidden()
       .on_size_change((size, cx) => {
         const s = unzoom({ x: size.width, y: size.height });
@@ -494,6 +645,7 @@ export default class ControlRoom extends View {
         this.redraw(cx);
       })
       .on_mouse_down("left", (e) => {
+        this.panned = false;
         const from = unzoom(e.position);
         const start = this.view();
         if (start) this.drag = { from, view: start };
@@ -508,7 +660,7 @@ export default class ControlRoom extends View {
         .children(paths.filter(([edge]) => !edge.animated)
           .map(([edge, path]) => this.edge(edge, path, view)))
         .child(div().absolute().left(0).top(0).size_full().child(this.flow))
-        .children(g.nodes.map((node) => this.box(node, placed.boxes[node.id], view)))
+        .children(g.nodes.map((node) => this.box(node, placed.boxes[node.id], view, live)))
         .children(paths.filter(([edge]) => edge.dashed)
           .map(([edge, path]) => this.pill(edge, path, view))))
       // Over the graph when there is one (a failed read keeps the last drawing), else in the middle.
