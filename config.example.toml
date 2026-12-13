@@ -24,6 +24,12 @@ model = "opus"
 # Do not add --disable-slash-commands: it breaks /clear and /effort sent with `hc send`.
 [workers]
 extra_args = []
+# argv starts every worker on another agent CLI instead of claude. The tier model ([tiers.*] model),
+# the task's effort, extra_args and code_mode are then not used; for agy, pick a model ID that carries
+# the effort (gemini-4-carbon-high). `{prompt}`, at most once, marks where the prompt goes; without it,
+# the prompt is last. The CLI must run `python3 "$HSK" ...` without stopping to ask, or the worker
+# waits on a dialog for you.
+# argv = ["agy", "--model", "gemini-4-carbon-high", "--prompt-interactive", "{prompt}"]
 # Claude Code's experimental Code Mode for workers: Claude writes JavaScript that makes several tool calls in
 # one step (docs/spike-code-mode.md). false: never. "task": only tasks whose line says `code on` (the planner
 # writes it on many-file tasks whose brief forbids shell edits, where the spike halved cost and time). true:
