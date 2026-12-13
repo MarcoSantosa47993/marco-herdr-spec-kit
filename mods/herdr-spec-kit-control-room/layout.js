@@ -1,7 +1,8 @@
 // Where the boxes and group frames go: left to right by dependency depth, one horizontal band per
 // worker group (so members stay together and frames never overlap) and one for the other tasks. Pure.
 
-export const BOX = { w: 180, h: 72 }; // heading, status and cost lines
+export const BOX = { w: 200, h: 72 }; // heading, status and cost lines
+export const CHIP = { h: 16, pad: 6 }; // one row per attempt under them, and the room below the trail
 export const GAP = { x: 96, y: 24 };
 const PAD = 14;
 const LABEL = 22;
@@ -25,6 +26,8 @@ function columns(graph) {
 /** {boxes: {id: {x, y, w, h}}, groups: [{worker, label, members, x, y, w, h}], bounds: {x, y, w, h}} */
 export function layout(graph) {
   const column = columns(graph);
+  const heights = new Map(graph.nodes.map((n) =>
+    [n.id, BOX.h + (n.chips?.length ? n.chips.length * CHIP.h + CHIP.pad : 0)]));
   const bands = new Map(); // worker (null: no group) -> its tasks, in task order
   for (const n of graph.nodes) {
     if (!bands.has(n.worker)) bands.set(n.worker, []);
@@ -36,14 +39,15 @@ export function layout(graph) {
   for (const [worker, ids] of bands) {
     const group = graph.groups.find((g) => g.worker === worker);
     const first = top + PAD + LABEL;
-    const rows = new Map(); // column -> tasks placed in it
+    const next = new Map(); // column -> the y of its next box
     for (const id of ids) {
       const c = column.get(id);
-      const row = rows.get(c) ?? 0;
-      rows.set(c, row + 1);
-      boxes[id] = { x: PAD + c * (BOX.w + GAP.x), y: first + row * (BOX.h + GAP.y), ...BOX };
+      const y = next.get(c) ?? first;
+      const h = heights.get(id);
+      next.set(c, y + h + GAP.y);
+      boxes[id] = { x: PAD + c * (BOX.w + GAP.x), y, w: BOX.w, h };
     }
-    const bottom = first + Math.max(...rows.values()) * (BOX.h + GAP.y) - GAP.y + PAD;
+    const bottom = Math.max(...next.values()) - GAP.y + PAD;
     if (group) {
       const xs = ids.map((id) => boxes[id].x);
       const x = Math.min(...xs) - PAD;

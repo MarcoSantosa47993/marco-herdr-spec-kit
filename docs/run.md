@@ -349,3 +349,34 @@ error-looking lines and the last 80 lines. Retries and triage get the tail first
 
 `hcio.end`: close its tab or pane if it has one, `hc kill`, `hc wait --timeout 10`, `hc rm` (retried
 once on "still running"). Only agents the kit started are ended.
+
+## Control room
+
+`mods/herdr-spec-kit-control-room/` is a Herdr mod: one run as a tab, the focused space's run first, with a
+chip per other live run.
+
+Install: `hsk mod install` links the folder into Herdr's mods and records which `python3` and `hsk` to call;
+`hsk coordinator` re-points that link when a plugin update moves the folder. Open:
+`herdr-app do tab.new '{"mod":"herdr-spec-kit-control-room"}'`.
+
+It shows:
+
+- the graph: tasks left to right by `needs`, framed by worker group, with a PR pill that opens the PR;
+- the needs-you bar: the report's `needs_you` rows, and any worker Herdr sees at a permission dialog;
+- peek: a click on a task with a live agent (or `Show agent`) opens it over the tab;
+- attempt trails: one chip per attempt (`tier:effort`, result, cost, triage class), start and duration on hover;
+- the ticker: the report's last 50 events, newest first. The tick's step record is hidden beside the line it
+  repeats.
+
+It only reads `hsk runs` and `hsk report`, every 2 seconds while shown. It never runs a state-changing `hsk`
+or `tasks.py` command or writes to the run folder. Every action on the run is a sentence sent with `hc send`
+to the coordinator's terminal, which acts on it as your word:
+
+| Button | Sentence |
+|---|---|
+| Merge (asks first) | `Merge T3's PR #12.` |
+| Fix | `T3: send the code-review findings back to the worker and fix them.` |
+| Answer | `Answer for T3: <your words>` |
+| Resume | `Resume the run.` |
+
+With no coordinator running the buttons are off.

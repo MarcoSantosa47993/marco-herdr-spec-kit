@@ -13,6 +13,26 @@ const elapsed = (from, now) => {
 const unmet = (task) => task.needs.some((n) => !n.met);
 const edgeId = (need, task) => `${need.id}>${task.id}`;
 
+const EFFORT = { medium: "med" };
+const MARK = { pass: "✓", fail: "✗", timeout: "◷", exit: "⎋" };
+
+/** A task's trail, oldest first: [{text, tip, result, running}]. A running chip has no mark: the view
+ *  draws its spinner. `now` is in ms. */
+export function chips(task, now = Date.now()) {
+  return (task.attempts ?? []).map(({ tier, effort, result, cost, started, ended, triage }) => {
+    const agent = [tier, EFFORT[effort] ?? effort].filter(Boolean).join(":");
+    const text = [agent, MARK[result], cost == null ? null : money(cost)].filter(Boolean).join(" ");
+    const running = result === "running";
+    let took = null;
+    if (running) took = `running ${elapsed(started, now)}`;
+    else if (ended) took = `took ${elapsed(started, Date.parse(ended))}`;
+    const tip = started
+      ? [`started ${new Date(started).toTimeString().slice(0, 5)}`, took].filter(Boolean).join(" · ")
+      : "start time unknown";
+    return { text: triage ? `${text} ${triage}` : text, tip, result, running };
+  });
+}
+
 function statusLine(task, now, unlocked) {
   if (DONE.includes(task.status)) {
     if (task.merged && task.verified) return "merged + verified ✓";
@@ -42,6 +62,7 @@ function node(task, now, unlocked) {
     cost: cost && !status.includes(cost) ? cost : null,
     color: color(task),
     worker: task.worker,
+    chips: chips(task, now),
     pill: prPill(task),
     task,
   };
@@ -222,6 +243,55 @@ export function timeAgo(iso, now) {
   if (minutes < 60) return `${minutes}m ago`;
   if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
   return `${Math.floor(minutes / 1440)}d ago`;
+}
+
+// ---- ticker: the run's events, newest first
+
+const agent = (e) => [e.tier, e.effort].filter(Boolean).join(":");
+
+// The kinds with more to say than their name, each only when the line has what it says.
+const SAID = {
+  dispatched: (e) => e.tier && `dispatched ${agent(e)} (attempt ${e.attempt})`,
+  handover: (e) => e.tier && `handover ${agent(e)} (attempt ${e.attempt})${e.cleared ? ", cleared" : ""}`,
+  reported: (e) => e.status && `reported ${e.status}`,
+  gate: (e) => e.result && `gate ${e.result}`,
+  escalated: (e) => e.from && `escalated ${e.from} → ${e.to} (${e.triage})`,
+  budget_blocked: (e) => ["budget blocked", e.blocked?.join(", ")].filter(Boolean).join(": "),
+};
+
+/** One line of events.jsonl as {time, task, text}. */
+export function tickerLine(event) {
+  const { time, task, why, status, stage, step } = event;
+  const name = event.event;
+  const said = SAID[name]?.(event);
+  const why1 = why ? String(why).split("\n")[0] : null;
+  return {
+    time: time ? new Date(time).toTimeString().slice(0, 8) : "",
+    task: task ?? "",
+    text: said || [name ?? status ?? stage ?? step ?? "event", why1].filter(Boolean).join(": "),
+  };
+}
+
+// The tick's step record, and a bare stage line, repeat the event written beside them (within two
+// lines: a merge after main CI writes `merged` between the two).
+function echo(e, i, events) {
+  const name = e.event ?? (e.status ? null : e.stage);
+  if (!name || (e.event && !e.step)) return false;
+  return events.slice(Math.max(0, i - 2), i + 3)
+    .some((o) => o !== e && !o.step && o.event === name && o.task === e.task);
+}
+
+/** The rows of a report's `events` (newest first): [{key, time, task, text}]. A key is the line itself
+ *  and how many like it are older, so it holds as newer lines arrive. */
+export function ticker(events = []) {
+  const seen = new Map();
+  const keys = events.map((e) => JSON.stringify(e)).reverse().map((line) => {
+    const n = seen.get(line) ?? 0;
+    seen.set(line, n + 1);
+    return `${n}|${line}`;
+  }).reverse();
+  return events.map((e, i) => (echo(e, i, events) ? null : { key: keys[i], ...tickerLine(e) }))
+    .filter(Boolean).slice(0, 50);
 }
 
 // ---- needs you: what waits on the person, and the one sentence each button sends the coordinator

@@ -836,6 +836,7 @@ def budget_gate(path, cfg):
     blocked = list(drive.get("budget_blocked") or [])
     blocked += [tid for tid in res["blocked"] if tid not in blocked]
     ledger.write_drive(key, budget_blocked=blocked)
+    log(key, None, by="budget_cap", event="budget_blocked", blocked=blocked)
     say = ("The run's agents have spent $%.2f of its $%.2f cap ([run] max_run_dollars): the run is paused. On "
            "the person's yes, hsk resume %s --add-budget <dollars>." % (spent, cap, path))
     log(key, None, by="budget_cap", event="budget_cap", spent=spent, cap=cap, blocked=res["blocked"])
@@ -1096,6 +1097,8 @@ class Tick:
                              else ("verify failed", "failed"))
                 return "verify", {"event": "blocked", "task": v["id"], "why": why,
                                   "say": "%s's verify %s after the merge; log: %s" % (v["id"], what, r.get("log"))}
+            if code == 0:
+                log(self.key, v["id"], by="tick", event="verified")
             return "verify", {"event": "verified", "task": v["id"]}
         if nx.get("state") == "complete":
             return "complete", None

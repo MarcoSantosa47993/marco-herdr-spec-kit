@@ -782,6 +782,7 @@ class Watch:
         w["stage"] = stage
         if main_ci:
             return self.main_ci(self.task(t.id), w)
+        self.log(t, event="merged", pr=t.get("pr"), sha=snap.get("merge_sha"))
         self.run_on_merged(self.task(t.id), w, t.get("pr"), snap.get("merge_sha"), settings)
         return {"event": "merged", "task": t.id, "pr": t.get("pr"), "merge_sha": snap.get("merge_sha")}, {}
 
@@ -828,6 +829,7 @@ class Watch:
             return {"event": "main_failed", "task": t.id, "sha": sha, "failed": ev["failed"]}, {}
         self.tset(t.id, merged="now")
         self.log(t, stage="merged", was="main_ci", event="main_passed", sha=sha)
+        self.log(t, event="merged", pr=pr, sha=sha)
         w["stage"] = "merged"
         self.run_on_merged(self.task(t.id), w, pr, sha, settings)
         return {"event": "main_passed", "task": t.id, "sha": sha}, {}

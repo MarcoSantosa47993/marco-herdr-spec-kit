@@ -3,6 +3,8 @@
 // sentence into the coordinator's terminal. A click on a task peeks at its agent over the tab, so the
 // selected tab never changes. `hsk mod install` links this folder into Herdr.
 //
+// Along the bottom, a ticker lists the run's last events.
+//
 // It shows the focused space's run. The header switches to another live run, until focus moves to
 // another space.
 //
@@ -19,9 +21,9 @@ import {
 } from "herdr";
 import {
   MOD, graph, diff, matchRun, others, timeAgo, tabShown, hold, heldFlags, recount, costsAt, crossfade,
-  FLAG_MS, needsRows, rowKey, pruneSent, sentence, deliver, peekable,
+  FLAG_MS, needsRows, rowKey, pruneSent, sentence, deliver, peekable, ticker,
 } from "./model.js";
-import { layout, BOX, fit, zoomAt } from "./layout.js";
+import { layout, BOX, CHIP, fit, zoomAt } from "./layout.js";
 import { edgePath, strokePoints, dashPhase, DASH, PILL } from "./edges.js";
 
 const EVERY = 2000;
@@ -45,6 +47,8 @@ const STATUS = {
   red: ["#fb7185", "#22151e", 1.6],
   slate: [SITE.edge, SITE.box, 1.6],
 };
+// An attempt chip's text, by its result; any other is dim.
+const RESULT = { pass: SITE.teal, fail: "#fb7185", timeout: "#fb7185", exit: "#fb7185", running: SITE.sky };
 
 // Herdr's zoom: event positions and sizes are window px, styles are px before the zoom.
 const unzoom = (p) => {
@@ -248,10 +252,14 @@ export default class ControlRoom extends View {
     this.counts = {}; // cost count-ups
     this.tints = {}; // each box's two colour layers
     this.expire = false; // flags were just held: redraw when they end
+    this.events = []; // the ticker's rows
+    this.entering = new Set(); // keys of rows drawn clear, to fade in
+    this.slide = false; // rows are entering: show them after their first draw
   }
 
   show(report) {
-    if (this.report?.run?.key !== report.run?.key) {
+    const same = this.report?.run?.key === report.run?.key;
+    if (!same) {
       this.manual = null;
       this.forget();
     } else {
@@ -264,6 +272,11 @@ export default class ControlRoom extends View {
     this.report = report;
     this.message = null;
     if (report.v !== 1) return;
+    const had = new Set(this.events.map((row) => row.key));
+    this.events = ticker(report.events);
+    // A run's first report is all old news: only later lines fade in.
+    this.entering = new Set(same ? this.events.filter((row) => !had.has(row.key)).map((row) => row.key) : []);
+    this.slide = this.entering.size > 0;
     this.sent = pruneSent(this.sent, this.file, report.needs_you);
     const listed = report.needs_you.map((item) => rowKey(this.file, item));
     if (this.open && !listed.includes(this.open.key)) this.close();
@@ -356,6 +369,15 @@ export default class ControlRoom extends View {
     if (this.expire) {
       this.expire = false;
       cx.timer.after(FLAG_MS, (cx) => this.refresh(cx));
+    }
+    if (this.slide) {
+      this.slide = false;
+      // A transition eases later changes only, so a new row is drawn clear once before it shows.
+      cx.spawn(async (cx) => {
+        await cx.sleep(50);
+        this.entering = new Set();
+        cx.notify();
+      });
     }
     this.redraw(cx);
   }
@@ -478,9 +500,21 @@ export default class ControlRoom extends View {
       .text_color(this.scene.finished ? SITE.dim : SITE.sky).child(edge.label);
   }
 
-  // The PR's pill, in the box's corner. Its press stays here: no pan, and no peek.
+  // A task's attempts, one row each, under the box's three lines.
+  trail(node, id, dim, z) {
+    return v_flex().absolute().top(BOX.h * z).left(12 * z).right(12 * z)
+      .children(node.chips.map((chip, i) => div().id(`${id}-chip-${i}`).flex().items_center()
+        .gap(4 * z).h(CHIP.h * z).tooltip(chip.tip)
+        .text_color(this.scene.finished ? dim : RESULT[chip.result] ?? dim)
+        .child(div().min_w(0).truncate().text_size(10 * z).line_height(`${CHIP.h * z}px`)
+          .child(chip.text))
+        .when(chip.running && !this.scene.finished, (el) => el.child(div().flex_none()
+          .text_size(10 * z).line_height(`${CHIP.h * z}px`).frames(SPIN, 90)))));
+  }
+
+  // The PR's pill, beside the box's last line. Its press stays here: no pan, and no peek.
   prPill({ label, url }, z) {
-    return div().id("pr").absolute().bottom(6 * z).right(8 * z).px(5 * z).rounded(5 * z)
+    return div().id("pr").absolute().top((BOX.h - 22) * z).right(8 * z).px(5 * z).rounded(5 * z)
       .bg(SITE.panel).border(1).border_color(SITE.line).text_size(10.5 * z).line_height(`${14 * z}px`)
       .text_color(this.scene.finished ? SITE.dim : SITE.sky).child(label)
       .when(url, (el) => el.cursor_pointer()
@@ -497,28 +531,29 @@ export default class ControlRoom extends View {
     const id = `${this.report.run?.key}-${node.id}`;
     const { term, tip } = peekable(node.task, live);
     const tint = this.tints[node.id];
-    const whole = () => block(0, 0, BOX.w * z, BOX.h * z).rounded(10 * z);
+    const whole = () => block(0, 0, at.w * z, at.h * z).rounded(10 * z);
     const [border, fill, width] = STATUS[tint.base];
     const [overBorder, overFill, overWidth] = STATUS[tint.over];
     const inset = overWidth * z;
     const fading = (el, part) =>
       el.id(`${id}-${part}`).opacity(tint.top ? 1 : 0).transition("opacity", EASE);
-    return block(view.x + at.x * z, view.y + at.y * z, BOX.w * z, BOX.h * z).id(id)
+    return block(view.x + at.x * z, view.y + at.y * z, at.w * z, at.h * z).id(id)
       .when(term, (el) => el.cursor_pointer().on_click(() => { if (!this.panned) this.peek(term); }))
       .when(tip, (el) => el.tooltip(tip))
       .child(whole().border(width * z).border_color(border).bg(fill))
       // The new fill stops inside its border: GPUI paints a faded fill under the border too, which
       // darkens it half-way.
-      .child(fading(block(inset, inset, BOX.w * z - 2 * inset, BOX.h * z - 2 * inset)
+      .child(fading(block(inset, inset, at.w * z - 2 * inset, at.h * z - 2 * inset)
         .rounded(10 * z - inset).bg(overFill), "fill"))
       .child(fading(whole().border(inset).border_color(overBorder), "border"))
-      .child(v_flex().relative().size_full().justify_center().px(12 * z)
+      .child(v_flex().relative().w_full().h(BOX.h * z).justify_center().px(12 * z)
         .child(line(node.heading, 12.5, fg, z).font_weight(600))
         .child(line(node.status, 11, dim, z))
         .when(node.cost, (el) => el.child(line(node.cost, 11, dim, z))))
       .when(node.task.status === "running", (el) => el.child(div().absolute()
         .top(8 * z).right(10 * z).text_size(12 * z).line_height(`${16 * z}px`)
         .text_color(SITE.sky).frames(SPIN, 90)))
+      .when(node.chips.length, (el) => el.child(this.trail(node, id, dim, z)))
       .when(node.pill, (el) => el.child(this.prPill(node.pill, z)));
   }
 
@@ -608,6 +643,20 @@ export default class ControlRoom extends View {
       .children(rows.map((row) => this.needRow(row)));
   }
 
+  // The run's events, newest first, under the graph.
+  tickerBar() {
+    if (this.report?.v !== 1 || !this.events.length) return null;
+    const t = theme();
+    return v_flex().id("ticker").w_full().flex_none().max_h(96).overflow_y_scroll()
+      .px(12).py(3).border_t(1).border_color(t.border).text_size(11)
+      .children(this.events.map((row) => div().id(`event-${row.key}`).flex().flex_none().items_center()
+        .gap(8).w_full().h(18)
+        .opacity(this.entering.has(row.key) ? 0 : 1).transition("opacity", EASE)
+        .child(div().flex_none().text_color(t.dim).child(row.time))
+        .child(div().flex_none().w(36).text_color(t.muted).child(row.task))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(row.text))));
+  }
+
   // Herdr's live data redraws the tab, so a change of space or of its terminals shows here.
   watchSpace(cx) {
     if (this.runs == null || this.retargeting) return;
@@ -626,10 +675,12 @@ export default class ControlRoom extends View {
     const { live, rows } = this.needs();
     const header = this.header(live);
     const bar = this.needsBar(rows);
+    const events = this.tickerBar();
     return v_flex().size_full().bg(theme().background).font_family(this.font)
       .when(header, (el) => el.child(header))
       .when(bar, (el) => el.child(bar))
-      .child(div().flex_1().w_full().min_h(0).child(this.canvas()));
+      .child(div().flex_1().w_full().min_h(0).child(this.canvas()))
+      .when(events, (el) => el.child(events));
   }
 
   canvas() {
