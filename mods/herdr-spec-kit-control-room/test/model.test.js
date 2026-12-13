@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { graph, diff, matchRun, pickRun, tabShown, MOD } from "../model.js";
+import { graph, diff, matchRun, others, timeAgo, tabShown, MOD } from "../model.js";
 
 const load = (name) => JSON.parse(readFileSync(new URL(`../fixtures/${name}.json`, import.meta.url)));
 const FIXTURES = ["empty", "mockup", "mockup-prev", "30-task", "finished", "paused"];
@@ -138,16 +138,35 @@ test("a box shows its cost once: on its own line unless the status carries it", 
   assert.equal(costs.T4.cost, null);
 });
 
-test("pickRun keeps the shown run while it is live, else takes the latest changed live one", () => {
-  const a = run("a", { live: false });
-  const b = run("b");
-  const c = run("c");
-  assert.equal(pickRun([a, b, c], null), b.tasks_file); // hsk runs lists the latest changed first
-  assert.equal(pickRun([b, c], c.tasks_file), c.tasks_file);
-  assert.equal(pickRun([a, b], a.tasks_file), b.tasks_file);
-  assert.equal(pickRun([a], a.tasks_file), a.tasks_file); // finished, and nothing else: stay on it
-  assert.equal(pickRun([a], null), null);
-  assert.equal(pickRun([], null), null);
+test("matchRun prefers any live match over a finished one an earlier rule finds", () => {
+  const old = run("old", { coordinator: { term: "t1" }, live: false, finished_at: "2026-01-05T09:00:00Z" });
+  const now = run("now", { terms: ["t1"] });
+  assert.equal(match([old, now]), "now");
+  assert.equal(match([old]), "old");
+});
+
+test("matchRun takes no stopped, unfinished run, and nothing for a space on another machine", () => {
+  assert.equal(match([run("idle", { terms: ["t1"], live: false })]), null);
+  assert.equal(matchRun({ ...space, machine: "box" }, [run("c")], terminals, panes), null);
+});
+
+test("others lists the live runs not shown, each with its needs-you count", () => {
+  const a = run("a", { title: "Alpha", needs_you: 2 });
+  const b = run("b", { title: null, needs_you: 0 });
+  const done = run("done", { live: false, needs_you: 1 });
+  assert.deepEqual(others([a, b, done], b.tasks_file), [{ tasks_file: a.tasks_file, label: "Alpha", needs_you: 2 }]);
+  assert.deepEqual(others([a, b], a.tasks_file).map((r) => r.label), ["b"]);
+});
+
+test("timeAgo counts in whole minutes, hours, then days", () => {
+  const now = Date.parse("2026-01-05T12:00:00Z");
+  const ago = (s) => timeAgo(new Date(now - s * 1000).toISOString(), now);
+  assert.equal(ago(-5), "just now");
+  assert.equal(ago(59), "just now");
+  assert.equal(ago(60), "1m ago");
+  assert.equal(ago(3599), "59m ago");
+  assert.equal(ago(7200), "2h ago");
+  assert.equal(ago(86400 * 3 + 5), "3d ago");
 });
 
 test("tabShown is false only while the tab holding this copy is not the shown one", () => {

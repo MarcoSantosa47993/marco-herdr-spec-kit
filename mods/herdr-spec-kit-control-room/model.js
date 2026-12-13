@@ -162,8 +162,10 @@ const inside = (path, folder) => path === folder || path.startsWith(`${folder}/`
 const parent = (path) => path.slice(0, path.lastIndexOf("/"));
 const latest = (runs, key) => runs.reduce((a, b) => ((b[key] ?? "") > (a[key] ?? "") ? b : a));
 
-/** The run a space shows, or null. `terminals` and `panes` are shaped like Herdr's. */
+/** The run a space shows, or null: a live one, else its last finished one. `terminals` and `panes`
+ *  are shaped like Herdr's. Spaces on another machine have no run. */
 export function matchRun(space, runs, terminals, panes) {
+  if (space.machine) return null;
   const tabs = new Set(space.tabs.map((t) => t.id));
   const mine = panes.filter((p) => tabs.has(p.tab));
   const live = new Set(terminals.map((t) => t.address));
@@ -175,21 +177,32 @@ export function matchRun(space, runs, terminals, panes) {
     (run) => run.terms.some((t) => here.has(t)),
     (run) => folders(run).some((f) => cwds.some((c) => inside(c, f))),
   ];
-  for (const rule of rules) {
-    const found = runs.filter(rule);
-    if (!found.length) continue;
-    const running = found.filter((r) => r.live);
-    return running.length ? latest(running, "changed_at") : latest(found, "finished_at");
+  const pools = [
+    [runs.filter((r) => r.live), "changed_at"],
+    [runs.filter((r) => !r.live && r.finished_at), "finished_at"],
+  ];
+  for (const [pool, when] of pools) {
+    for (const rule of rules) {
+      const found = pool.filter(rule);
+      if (found.length) return latest(found, when);
+    }
   }
   return null;
 }
 
-/** The tasks file to show, from `hsk runs` (latest changed first): the shown run while it is live,
- *  else the latest changed live one, else the shown run still (it has just finished), else null. */
-export function pickRun(runs, current) {
-  const live = runs.filter((r) => r.live);
-  if (live.some((r) => r.tasks_file === current)) return current;
-  return live[0]?.tasks_file ?? current;
+/** The switcher's entries: the live runs other than the one shown. */
+export function others(runs, shown) {
+  return runs.filter((r) => r.live && r.tasks_file !== shown)
+    .map((r) => ({ tasks_file: r.tasks_file, label: r.title || r.key, needs_you: r.needs_you }));
+}
+
+/** "2h ago", for an ISO time and `now` in ms. */
+export function timeAgo(iso, now) {
+  const minutes = Math.floor((now - Date.parse(iso)) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
+  return `${Math.floor(minutes / 1440)}d ago`;
 }
 
 /** Whether this copy's tab is the shown one. `tab` is the shown tab, `own` the tab this copy opened

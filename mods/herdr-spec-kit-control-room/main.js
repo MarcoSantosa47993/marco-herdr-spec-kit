@@ -1,7 +1,10 @@
 // The control room: one herdr-spec-kit run as a dependency graph, in a Herdr tab. It only reads,
 // through `hsk runs` and `hsk report`. `hsk mod install` links this folder into Herdr.
 //
-// Props: {tasks_file} shows that run, else the newest live one. {fixture, fixture_prev?} draws a
+// It shows the focused space's run. The header switches to another live run, until focus moves to
+// another space.
+//
+// Props: {tasks_file} starts on that run, as if chosen in the header. {fixture, fixture_prev?} draws a
 // report from a JSON file instead (screenshots). {fps: true} shows the frame monitor and keeps
 // panning, to measure the frame budget.
 
@@ -10,15 +13,17 @@ import { v_flex } from "gpui-base";
 import { fps_monitor } from "gpui-fps";
 import {
   exec, readTextFile, home, window as appWindow, checking, theme, settings, fonts, panes, focused,
-  props,
+  spaces, terminals, props,
 } from "herdr";
 import {
-  MOD, graph, diff, pickRun, tabShown, hold, heldFlags, recount, costsAt, crossfade, FLAG_MS,
+  MOD, graph, diff, matchRun, others, timeAgo, tabShown, hold, heldFlags, recount, costsAt, crossfade,
+  FLAG_MS,
 } from "./model.js";
 import { layout, BOX, fit, zoomAt } from "./layout.js";
 import { edgePath, strokePoints, dashPhase, DASH, PILL } from "./edges.js";
 
 const EVERY = 2000;
+const NO_RUN = "No herdr-spec-kit run here.";
 const FRAME = 33; // moving dashes and counts, about 30 fps
 const EASE = 300; // a box's change of colour
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -93,9 +98,12 @@ export default class ControlRoom extends View {
     this.size = null;
     this.drag = null;
     this.font = fonts().includes("IBM Plex Mono") ? "IBM Plex Mono" : settings().font_family;
-    this.tasksFile = given.tasks_file ?? null;
-    this.picked = null;
+    this.runs = null; // `hsk runs`, once read
+    this.space = undefined; // the focused space's id
+    this.chosen = given.tasks_file ?? null; // picked over the space's run
+    this.file = undefined; // the tasks file shown; null for none
     this.reading = false;
+    this.retargeting = false;
     this.flow = cx.new(Flow);
     if (checking()) return;
     const tab = focused()?.tab;
@@ -106,8 +114,52 @@ export default class ControlRoom extends View {
       cx.spawn((cx) => this.play(given.fixture, given.fixture_prev, cx));
       return;
     }
+    this.follow();
     cx.timer.every(EVERY, (cx) => this.poll(cx));
     this.poll(cx);
+  }
+
+  // ---- reading
+
+  onScreen() {
+    return Boolean(appWindow()?.visible) && tabShown(panes(), focused()?.tab, this.tab);
+  }
+
+  // ---- which run
+
+  // A move to another space drops the run picked in the last one.
+  follow() {
+    const space = focused()?.space;
+    if (space === this.space) return;
+    if (this.space !== undefined) this.chosen = null;
+    this.space = space;
+  }
+
+  // The tasks file to show, or null.
+  target() {
+    if (this.chosen) return this.chosen;
+    const space = spaces().find((s) => s.id === this.space);
+    return (space && matchRun(space, this.runs ?? [], terminals(), panes())?.tasks_file) ?? null;
+  }
+
+  // Drops the last run's report, so it never shows as this one's.
+  switchTo(file) {
+    this.file = file;
+    this.report = null;
+    this.message = file ? null : NO_RUN;
+  }
+
+  retarget(cx) {
+    const file = this.target();
+    if (file === this.file) return;
+    this.switchTo(file);
+    this.refresh(cx);
+    this.poll(cx);
+  }
+
+  choose(file, cx) {
+    this.chosen = file;
+    this.retarget(cx);
   }
 
   // ---- reading
@@ -120,21 +172,24 @@ export default class ControlRoom extends View {
     if (this.reading || !this.onScreen()) return;
     this.reading = true;
     cx.spawn(async (cx) => {
+      let stale = false;
       try {
-        await this.read();
+        stale = await this.read();
       } catch (e) {
         this.message = String(e?.message ?? e);
       }
       this.reading = false;
       this.refresh(cx);
+      if (stale) this.poll(cx);
     });
   }
 
+  // True when the run to show changed while its report was being read.
   async read() {
     const kit = await readTextFile(`${home()}/.config/herdr-app/data/${MOD}/kit.json`);
     if (kit == null) {
       this.message = "Run hsk mod install";
-      return;
+      return false;
     }
     const { python, hsk } = JSON.parse(kit);
     const ask = async (...args) => {
@@ -144,18 +199,23 @@ export default class ControlRoom extends View {
       }
       return JSON.parse(r.stdout);
     };
-    let file = this.tasksFile;
-    if (!file) {
-      const list = await ask("runs");
-      if (list.v !== 1) return this.show(list); // draws as "Update herdr-spec-kit"
-      file = this.picked = pickRun(list.runs, this.picked);
-      if (!file) {
-        this.report = null;
-        this.message = "No live run";
-        return;
-      }
+    const list = await ask("runs");
+    if (list.v !== 1) {
+      this.show(list); // draws as "Update herdr-spec-kit"
+      return false;
     }
-    this.show(await ask("report", file));
+    this.runs = list.runs;
+    this.follow();
+    const file = this.target();
+    if (file !== this.file) this.switchTo(file);
+    if (!file) {
+      this.message = NO_RUN;
+      return false;
+    }
+    const report = await ask("report", file);
+    if (this.file !== file) return true;
+    this.show(report);
+    return false;
   }
 
   async play(fixture, prev, cx) {
@@ -204,17 +264,20 @@ export default class ControlRoom extends View {
   // Rebuilds what is drawn, after a report or the passing of time.
   refresh(cx) {
     const now = Date.now();
-    const costs = costsAt(this.counts, now);
-    const g = this.report ? graph(this.report, { now, costs, ...heldFlags(this.held, now) }) : null;
+    const finished = this.report?.run?.finished_at ?? null;
+    const costs = finished ? {} : costsAt(this.counts, now);
+    const flags = finished ? {} : heldFlags(this.held, now);
+    const g = this.report ? graph(this.report, { now, costs, ...flags }) : null;
     const placed = g?.nodes.length ? layout(g) : null;
     this.bounds = placed?.bounds ?? null;
     const paths = placed ? g.edges.map((edge) =>
       [edge, edgePath(placed.boxes[edge.from], placed.boxes[edge.to])]) : [];
     for (const node of placed ? g.nodes : []) {
       const verified = node.color === "teal" && node.task.merged && node.task.verified;
-      this.tints[node.id] = crossfade(this.tints[node.id], verified ? "verified" : node.color);
+      const color = finished ? "slate" : verified ? "verified" : node.color;
+      this.tints[node.id] = crossfade(this.tints[node.id], color);
     }
-    this.scene = { g, placed, paths };
+    this.scene = { g, placed, paths, finished };
     this.counting = Object.keys(costs).length > 0;
     this.ticking = Boolean(placed) && g.nodes.some((n) => n.task.status === "running");
     if (this.expire) {
@@ -237,8 +300,9 @@ export default class ControlRoom extends View {
     cx.notify();
   }
 
-  // Each second: the running timers, and dashes that stopped while the tab was hidden.
+  // Each second: the space, the running timers, and dashes that stopped while the tab was hidden.
   tick(cx) {
+    this.follow(); // also while hidden, so a visit to another space drops the chosen run
     if (!this.onScreen()) return;
     if (this.ticking) this.refresh(cx);
     else this.animate(cx);
@@ -327,7 +391,7 @@ export default class ControlRoom extends View {
 
   // An edge that is not moving.
   edge(edge, path, view) {
-    const color = edge.dashed && edge.met ? SITE.sky : SITE.edge;
+    const color = edge.dashed && edge.met && !this.scene.finished ? SITE.sky : SITE.edge;
     return stroke(strokePoints(path, view), color, view.zoom, edge.dashed);
   }
 
@@ -336,14 +400,15 @@ export default class ControlRoom extends View {
     const { x, y } = path.pill;
     return block(view.x + (x - PILL.w / 2) * z, view.y + (y - PILL.h / 2) * z, PILL.w * z, PILL.h * z)
       .flex().items_center().justify_center().rounded(5 * z).bg(SITE.panel).border(1).border_color(SITE.line)
-      .text_size(10.5 * z).line_height(`${14 * z}px`).text_color(SITE.sky).child(edge.label);
+      .text_size(10.5 * z).line_height(`${14 * z}px`)
+      .text_color(this.scene.finished ? SITE.dim : SITE.sky).child(edge.label);
   }
 
   box(node, at, view) {
     const z = view.zoom;
     const t = theme();
     const dark = settings().dark !== false;
-    const fg = dark ? t.foreground : SITE.fg;
+    const fg = this.scene.finished ? SITE.dim : dark ? t.foreground : SITE.fg;
     const dim = dark ? t.muted : SITE.dim;
     const id = `${this.report.run?.key}-${node.id}`;
     const tint = this.tints[node.id];
@@ -375,13 +440,54 @@ export default class ControlRoom extends View {
     return this.message ?? (g ? null : "Loading…");
   }
 
-  render() {
+  // The other live runs, each a chip to show it, with what it needs of the person.
+  header() {
+    const t = theme();
+    const { finished } = this.scene ?? {};
+    const rest = others(this.runs ?? [], this.file);
+    if (!finished && !rest.length) return null;
+    return div().flex().flex_wrap().items_center().gap(8).w_full().px(12).py(6)
+      .border_b(1).border_color(t.border).text_size(12)
+      .when(this.report?.run, (el) => el.child(div().font_weight(600).text_color(t.foreground)
+        .child(this.report.run.title || this.report.run.key)))
+      .when(finished, (el) => el.child(div().text_color(t.muted)
+        .child(`finished ${timeAgo(finished, Date.now())}`)))
+      .when(rest.length, (el) => el.child(div().ml_auto().text_color(t.muted).child("Other runs")))
+      .children(rest.map((run) => div().id(`run-${run.tasks_file}`).flex().items_center().gap(6)
+        .px(8).py(2).rounded(6).bg(t.surface).border(1).border_color(t.border).cursor_pointer()
+        .text_color(t.foreground).child(run.label)
+        .when(run.needs_you > 0, (el) => el.child(div().px(5).rounded(8).bg(STATUS.amber[0])
+          .text_color(SITE.box).font_weight(600).child(String(run.needs_you))))
+        .on_click((_e, cx) => this.choose(run.tasks_file, cx))));
+  }
+
+  // Herdr's live data redraws the tab, so a change of space or of its terminals shows here.
+  watchSpace(cx) {
+    if (this.runs == null || this.retargeting) return;
+    this.follow();
+    if (this.target() === this.file) return;
+    this.retargeting = true;
+    cx.spawn(async (cx) => {
+      await cx.sleep(0); // not while drawing
+      this.retargeting = false;
+      this.retarget(cx);
+    });
+  }
+
+  render(cx) {
+    this.watchSpace(cx);
+    const header = this.header();
+    return v_flex().size_full().bg(theme().background).font_family(this.font)
+      .when(header, (el) => el.child(header))
+      .child(div().flex_1().w_full().min_h(0).child(this.canvas()));
+  }
+
+  canvas() {
     const t = theme();
     const { g = null, placed = null, paths = [] } = this.scene ?? {};
     const view = this.view();
     const notice = this.notice(g);
-    return div().id("canvas").relative().size_full().overflow_hidden().bg(t.background)
-      .font_family(this.font)
+    return div().id("canvas").relative().size_full().overflow_hidden()
       .on_size_change((size, cx) => {
         const s = unzoom({ x: size.width, y: size.height });
         this.size = { width: s.x, height: s.y };
