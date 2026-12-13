@@ -46,3 +46,20 @@ export function segmentRect({ x1, y1, x2, y2 }, view, thickness) {
 export function dashPhase(t, speed = 20) {
   return ((t * speed) / 1000) % (DASH.on + DASH.off);
 }
+
+/** How far before its source a path is stroked at `phase`, so its dashes are spaced from the
+ *  dependent: edges into one task then share them where they run together, and they move toward it
+ *  as `phase` grows. */
+export function lead(length, phase = 0) {
+  const period = DASH.on + DASH.off;
+  return (period - ((length + phase) % period)) % period;
+}
+
+/** The screen points of an edge's stroke in a view {x, y, zoom}. It starts `lead` early, along its
+ *  level first segment, where the source box covers it. */
+export function strokePoints({ points, length }, view, phase = 0) {
+  return points.map(([x, y], i) => ({
+    x: view.x + (i ? x : x - lead(length, phase)) * view.zoom,
+    y: view.y + y * view.zoom,
+  }));
+}

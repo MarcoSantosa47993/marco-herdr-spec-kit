@@ -54,8 +54,8 @@ function group(g, tasks) {
 }
 
 /** {nodes, groups, edges, unsupported}. `unlocked` and `lit` are the ids diff() returned, for as long
- *  as the view flags them; `now` is in ms. */
-export function graph(report, { now = Date.now(), unlocked = [], lit = [] } = {}) {
+ *  as the view flags them; `costs` are what costsAt() says to show while counting; `now` is in ms. */
+export function graph(report, { now = Date.now(), unlocked = [], lit = [], costs = {} } = {}) {
   if (report.v !== 1) return { nodes: [], groups: [], edges: [], unsupported: true };
   const flagged = new Set(unlocked);
   const shining = new Set(lit);
@@ -75,7 +75,7 @@ export function graph(report, { now = Date.now(), unlocked = [], lit = [] } = {}
       };
     }));
   return {
-    nodes: report.tasks.map((t) => node(t, now, flagged)),
+    nodes: report.tasks.map((t) => node(t.id in costs ? { ...t, cost: costs[t.id] } : t, now, flagged)),
     groups: report.groups.map((g) => group(g, report.tasks)),
     edges,
     unsupported: false,
@@ -97,6 +97,65 @@ export function diff(prev, next) {
     if (met.length && task.status === "pending" && !unmet(task)) out.unlocked.push(task.id);
   }
   return out;
+}
+
+// ---- motion: the times are all in ms, and passed in
+
+export const FLAG_MS = 5000;
+export const COUNT_MS = 600;
+
+/** The flags still held at `now`, plus what diff() just found, each for 5 s from then. */
+export function hold(held, { unlocked, lit }, now) {
+  const keep = (was = {}, ids) => Object.fromEntries([
+    ...Object.entries(was).filter(([, until]) => until > now),
+    ...ids.map((id) => [id, now + FLAG_MS]),
+  ]);
+  return { unlocked: keep(held?.unlocked, unlocked), lit: keep(held?.lit, lit) };
+}
+
+/** {unlocked: task ids, lit: edge ids} as graph() takes them. */
+export function heldFlags(held, now) {
+  const ids = (map = {}) => Object.keys(map).filter((id) => map[id] > now);
+  return { unlocked: ids(held?.unlocked), lit: ids(held?.lit) };
+}
+
+/** From `from` to `to` over COUNT_MS, `elapsed` ms in. */
+export function countUp(from, to, elapsed) {
+  const t = Math.max(0, elapsed / COUNT_MS);
+  return t < 1 ? from + (to - from) * t : to;
+}
+
+/** {task id: {from, to, at}}: the cost counts running after report `prev` became `next`. */
+export function recount(counts, prev, next, now) {
+  const before = new Map((prev?.tasks ?? []).map((t) => [t.id, t]));
+  const out = {};
+  for (const task of next.tasks ?? []) {
+    const old = before.get(task.id);
+    if (!old || task.cost == null) continue;
+    const count = counts[task.id];
+    if (old.cost !== task.cost) {
+      const from = count ? countUp(count.from, count.to, now - count.at) : old.cost ?? 0;
+      out[task.id] = { from, to: task.cost, at: now };
+    } else if (count) out[task.id] = count;
+  }
+  return out;
+}
+
+/** {task id: cost to show} for the counts not yet done; empty once all are. */
+export function costsAt(counts, now) {
+  return Object.fromEntries(Object.entries(counts)
+    .filter(([, c]) => now - c.at < COUNT_MS)
+    .map(([id, c]) => [id, countUp(c.from, c.to, now - c.at)]));
+}
+
+/** A box's two colour layers: {base, over, top}, `over` showing while `top`. A new colour goes to
+ *  the side that is hidden, so only `over`'s opacity has to change, which GPUI can ease. */
+export function crossfade(layers, color) {
+  if (!layers) return { base: color, over: color, top: false };
+  if ((layers.top ? layers.over : layers.base) === color) return layers;
+  return layers.top
+    ? { base: color, over: layers.over, top: false }
+    : { base: layers.base, over: color, top: true };
 }
 
 const inside = (path, folder) => path === folder || path.startsWith(`${folder}/`);
