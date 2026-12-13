@@ -279,9 +279,80 @@ LONG_WAIT = 300
 
 # Parsed transcripts, by path: (mtime, size, [(rid, time, record, sent)]). Keeps `board --watch` cheap.
 _CACHE = {}
+# The runs whose disk cache is loaded, by key: ({path: (mtime, size)} as on disk, paths asked for since).
+_OPEN = {}
+CACHE_VERSION = 1
+
+
+def cost_cache_path(key):
+    """runs/<key>/cost-cache.json: _CACHE's entries for the transcripts this run's reports priced."""
+    return os.path.join(run_dir(key), "cost-cache.json")
+
+
+def _cached_time(value):
+    if value is None:
+        return None
+    parsed = tasks.parse_iso(value)
+    if parsed is None:
+        raise ValueError("bad time %r" % (value,))
+    return parsed
+
+
+def _cached_usage(rec):
+    for u in [rec] + rec["advisor"]:
+        if not isinstance(u["model"], (str, type(None))) or \
+                not all(isinstance(u[k], (int, float)) for k in ("input", "w5", "w1", "read", "output")):
+            raise ValueError("bad usage record")
+    return rec
+
+
+def _read_cost_cache(key):
+    """{path: _CACHE entry}; empty when the file is missing, unreadable or the wrong shape."""
+    data = tasks.read_json(cost_cache_path(key))
+    try:
+        if data["v"] != CACHE_VERSION:
+            return {}
+        return {path: (mtime, size, [(rid, _cached_time(at), _cached_usage(rec), _cached_time(sent))
+                                     for rid, at, rec, sent in reqs])
+                for path, (mtime, size, reqs) in data["files"].items()}
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return {}
+
+
+def load_cost_cache(key):
+    """Fill _CACHE from the run's disk cache; pair with save_cost_cache."""
+    stored = _read_cost_cache(key)
+    for path, hit in stored.items():
+        _CACHE.setdefault(path, hit)
+    _OPEN[key] = ({path: hit[:2] for path, hit in stored.items()}, set())
+
+
+def save_cost_cache(key):
+    """Write the run's disk cache when its transcripts changed since the load. Never fails."""
+    stored, asked = _OPEN.pop(key)
+    keep = {path: _CACHE[path] for path in set(stored) | asked if path in _CACHE and os.path.exists(path)}
+    if {path: hit[:2] for path, hit in keep.items()} == stored:
+        return
+
+    def iso(t):
+        return None if t is None else t.isoformat()
+
+    files = {path: [mtime, size, [[rid, iso(at), rec, iso(sent)] for rid, at, rec, sent in reqs]]
+             for path, (mtime, size, reqs) in keep.items()}
+    path = cost_cache_path(key)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        os.makedirs(run_dir(key), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"v": CACHE_VERSION, "files": files}, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def file_requests(path):
+    for _, asked in _OPEN.values():
+        asked.add(path)
     try:
         st = os.stat(path)
     except OSError:

@@ -1,8 +1,8 @@
 """hsk report and hsk runs: one run, or every known run, as one versioned JSON object, for a control room
 that polls them every few seconds.
 
-Read-only: it writes nothing, runs no git or other program and never touches the network. So it never
-calls tf.obj() or anything else that runs git. Standard library only, Python 3.9+.
+Read-only but for one file per run, runs/<key>/cost-cache.json (ledger.save_cost_cache). It runs no git
+or other program and never touches the network, so it never calls tf.obj() or anything else that runs git. Standard library only, Python 3.9+.
 """
 
 import datetime
@@ -85,10 +85,12 @@ def pr_number(pr):
     return int(m.group(1)) if m else None
 
 
-def pr_state(tf, t):
-    if t.get("merged"):
-        return "merged"
-    return watch.read_sidecar(tf, t).get("stage")
+def read_sidecars(tf):
+    return {t.id: watch.read_sidecar(tf, t) for t in tf.tasks()}
+
+
+def pr_state(t, w):
+    return "merged" if t.get("merged") else w.get("stage")
 
 
 def group_firsts(tf):
@@ -100,14 +102,14 @@ def group_firsts(tf):
     return out
 
 
-def groups(tf):
+def groups(tf, sidecars):
     out = []
     for worker, t in group_firsts(tf).items():
         members = tf.group(t)
         holder = next((m for m in reversed(members) if m.get("pr")), None)
         pr = holder.get("pr") if holder else None
         out.append({"worker": worker, "worktree": tasks.worktree_of(tf, t), "branch": tf.branch_name(t),
-                    "pr": pr, "pr_number": pr_number(pr), "pr_state": pr_state(tf, holder) if holder else None})
+                    "pr": pr, "pr_number": pr_number(pr), "pr_state": pr_state(holder, sidecars[holder.id]) if holder else None})
     return out
 
 
@@ -177,7 +179,7 @@ def attempts(tf, t, lines, starts):
     return out
 
 
-def task_list(tf, events):
+def task_list(tf, events, sidecars):
     dollars, seen = tasks.ledger_dollars(tf)
     waits = tasks.waits(tf)
     lines, starts = attempt_lines(tf), start_times(events)
@@ -187,7 +189,7 @@ def task_list(tf, events):
         out.append({"id": t.id, "title": title(tf, t), "tier": t.get("tier") or None,
                     "effort": t.get("effort") or None, "status": t.get("status") or "pending",
                     "worker": t.get("worker") or None, "needs": needs(tf, t), "pr": t.get("pr") or None,
-                    "pr_number": pr_number(t.get("pr")), "pr_state": pr_state(tf, t), "merge": merge_policy(tf, t),
+                    "pr_number": pr_number(t.get("pr")), "pr_state": pr_state(t, sidecars[t.id]), "merge": merge_policy(tf, t),
                     "merged": t.get("merged") or None, "verified": t.get("verified") or None,
                     "term": t.get("term") or None, "started": t.get("started") or None, "ctx_pct": pct,
                     "cost": cost, "waiting_on": waits.get(t.id), "triage": t.get("triage") or None,
@@ -213,13 +215,13 @@ def pr_items(tf, t, w, since):
     return out
 
 
-def needs_you(tf, events):
+def needs_you(tf, events, sidecars):
     import driver
 
     latest = {e.get("task"): e for e in events if e.get("task")}
     out = []
     for t in tf.tasks():
-        w = watch.read_sidecar(tf, t)
+        w = sidecars[t.id]
         event = latest.get(t.id, {})
         since = event.get("time") or w.get("polled_at") or file_time(tf)
         out.extend(pr_items(tf, t, w, since))
@@ -234,8 +236,14 @@ def needs_you(tf, events):
 
 def build(tf, cfg):
     events = read_events(tf.prefix)
-    return {"v": VERSION, "run": run_info(tf, cfg, events), "groups": groups(tf), "tasks": task_list(tf, events),
-            "needs_you": needs_you(tf, events), "events": events[-EVENTS:][::-1]}
+    sidecars = read_sidecars(tf)
+    ledger.load_cost_cache(tf.prefix)
+    try:
+        return {"v": VERSION, "run": run_info(tf, cfg, events), "groups": groups(tf, sidecars),
+                "tasks": task_list(tf, events, sidecars), "needs_you": needs_you(tf, events, sidecars),
+                "events": events[-EVENTS:][::-1]}
+    finally:
+        ledger.save_cost_cache(tf.prefix)
 
 
 def distinct(values):
@@ -251,11 +259,16 @@ def run_row(key):
     if tf.errors:
         return None
     events = read_events(tf.prefix)
-    row = run_state(tf, events)
-    row.update(repos=meta.get("repos") or [],
-               worktrees=distinct(tasks.worktree_of(tf, t) for t in group_firsts(tf).values()),
-               terms=distinct(t.get("term") for t in tf.tasks()), needs_you=len(needs_you(tf, events)))
-    return row
+    ledger.load_cost_cache(tf.prefix)
+    try:
+        row = run_state(tf, events)
+        row.update(repos=meta.get("repos") or [],
+                   worktrees=distinct(tasks.worktree_of(tf, t) for t in group_firsts(tf).values()),
+                   terms=distinct(t.get("term") for t in tf.tasks()),
+                   needs_you=len(needs_you(tf, events, read_sidecars(tf))))
+        return row
+    finally:
+        ledger.save_cost_cache(tf.prefix)
 
 
 def runs(cfg):

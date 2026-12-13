@@ -6,8 +6,10 @@ Run from the repo root: python3 -m unittest discover -s tests -v
 import hashlib
 import json
 import os
+import statistics
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -293,6 +295,8 @@ class ReadOnly(ReportCase):
                     out[os.path.join(folder, name)] = None
                 for name in files:
                     path = os.path.join(folder, name)
+                    if name == "cost-cache.json" and os.path.dirname(folder) == self.state_path("runs"):
+                        continue
                     st = os.stat(path)
                     with open(path, "rb") as f:
                         out[path] = (st.st_size, st.st_mtime_ns, hashlib.sha1(f.read()).hexdigest())
@@ -307,6 +311,7 @@ class ReadOnly(ReportCase):
         before = self.snapshot()
         self.report(env={"PATH": shims + os.pathsep + self.e.env["PATH"]})
         self.assertEqual(self.snapshot(), before)
+        self.assertTrue(os.path.exists(self.state_path("runs", "p", "cost-cache.json")))
         self.assertFalse(os.path.exists(log))
 
 PASSED_LINE = "repo . · tier haiku · effort low · gate pr · status done"
@@ -568,6 +573,128 @@ class Runs(ReportCase):
         self.assertEqual(len(self.runs(env={"PATH": shims + os.pathsep + self.e.env["PATH"]})), 2)
         self.assertEqual(ReadOnly.snapshot(self, tops), before)
         self.assertFalse(os.path.exists(log))
+
+class CostCache(ReportCase):
+    def priced_run(self):
+        self.tasksfile([LINE % "."])
+        write(self.state_path("runs", "p", "sessions.jsonl"), json.dumps(
+            {"role": "coordinator", "session": COORD, "program": "claude", "since": NINE, "until": None}) + "\n")
+        self.e.transcript(COORD, [entry("r1", "2026-12-01T09:10:00Z", out=100000)])
+        self.e.transcript(COORD, [entry("s1", "2026-12-01T09:11:00Z", out=1000)], sub="agent-1")
+        self.main = os.path.join(self.e.project, COORD + ".jsonl")
+        self.sub = os.path.join(self.e.project, COORD, "subagents", "agent-1.jsonl")
+        self.path = self.state_path("runs", "p", "cost-cache.json")
+
+    def cache(self):
+        with open(self.path) as f:
+            return json.load(f)
+
+    def cost(self):
+        return self.report()["run"]["cost"]
+
+    def assert_matches_transcripts(self, *paths):
+        files = self.cache()["files"]
+        self.assertEqual(sorted(files), sorted(paths))
+        for path in paths:
+            st = os.stat(path)
+            self.assertEqual(files[path][:2], [st.st_mtime, st.st_size])
+
+    def test_written_once_and_read_back(self):
+        self.priced_run()
+        first = self.cost()
+        self.assertGreater(first, 0)
+        self.assert_matches_transcripts(self.main, self.sub)
+        os.utime(self.path, (1, 1))
+        self.assertEqual(self.cost(), first)
+        self.assertEqual(os.stat(self.path).st_mtime, 1)
+
+    def test_an_unchanged_transcript_is_not_parsed_again(self):
+        self.priced_run()
+        first = self.cost()
+        data = self.cache()
+        data["files"][self.main][2][0][2]["output"] *= 2  # only a reader of the cache sees this
+        write(self.path, json.dumps(data))
+        self.assertGreater(self.cost(), first)
+
+    def test_a_changed_transcript_is_parsed_again(self):
+        self.priced_run()
+        first = self.cost()
+        with open(self.main, "a") as f:
+            f.write(entry("r2", "2026-12-01T09:20:00Z", out=100000) + "\n")
+        self.assertGreater(self.cost(), first)
+        self.assert_matches_transcripts(self.main, self.sub)
+
+    def test_a_deleted_transcript_is_dropped(self):
+        self.priced_run()
+        self.cost()
+        os.unlink(self.sub)
+        self.cost()
+        self.assert_matches_transcripts(self.main)
+
+    def test_a_bad_cache_file_is_ignored_and_rewritten(self):
+        self.priced_run()
+        first = self.cost()
+        good = self.cache()
+        wrong_record = json.loads(json.dumps(good))
+        del wrong_record["files"][self.main][2][0][2]["output"]
+        wrong_time = json.loads(json.dumps(good))
+        wrong_time["files"][self.main][2][0][1] = "yesterday"
+        for bad in ("{not json", "[]", '{"v": 1, "files": []}', '{"v": 1, "files": {"x": 3}}',
+                    json.dumps(dict(good, v=99)), json.dumps(wrong_record), json.dumps(wrong_time)):
+            write(self.path, bad)
+            self.assertEqual(self.cost(), first, bad)
+            self.assertEqual(self.cache(), good, bad)
+
+    def test_runs_leaves_a_current_cache_alone(self):
+        self.priced_run()
+        self.cost()
+        write(self.state_path("runs", "p", "run.json"), json.dumps({"tasks_file": self.tasks, "repos": []}))
+        os.utime(self.path, (1, 1))
+        self.assertEqual(len(self.hsk("runs")["runs"]), 1)
+        self.assertEqual(os.stat(self.path).st_mtime, 1)
+
+
+class Speed(ReportCase):
+    """A 30-task run with 90 attempts must report in under half a second once the cache is warm."""
+
+    def big_run(self):
+        lines, sessions, ledger_, events = [], [], [], []
+        window = {"role": "coordinator", "session": COORD, "program": "claude", "since": NINE, "until": None}
+        sessions.append(window)
+        for n in range(1, 31):
+            sid = "%08d-0000-0000-0000-000000000000" % n
+            status = ("done", "running", "waiting", "blocked", "pending")[n % 5]
+            lines.append("worker W%d · repo . · tier haiku · effort low · gate pr · status %s · session %s"
+                         " · term t%d · started %s · pr %s · attempts haiku:low>sonnet:medium>opus:high"
+                         % ((n - 1) // 3 + 1, status, sid, n, NINE, PR))
+            self.e.transcript(sid, [entry("%d-%d" % (n, i), "2026-12-01T09:%02d:%02dZ" % (i // 60, i % 60))
+                                    for i in range(300)])
+            sessions.append({"role": "worker", "session": sid, "program": "claude", "task": "T%d" % n,
+                             "since": NINE})
+            ledger_ += [{"spec": "p", "role": "worker", "task": "T%d" % n, "attempt": i, "dollars": 0.1,
+                         "result": "fail", "minutes": 3} for i in (1, 2, 3)]
+            write(os.path.join(self.handoffs, ".T%d.watch.json" % n), json.dumps({"stage": "checks"}))
+            write(os.path.join(self.handoffs, "T%d.md" % n), "# T%d handoff\nlast\n" % n)
+        self.tasksfile(lines)
+        events = [{"time": TEN, "task": "T%d" % (i % 30 + 1), "event": "polled"} for i in range(200)]
+        for path, records in ((self.state_path("runs", "p", "sessions.jsonl"), sessions),
+                              (self.state_path("ledger.jsonl"), ledger_),
+                              (self.state_path("runs", "p", "events.jsonl"), events)):
+            write(path, "".join(json.dumps(x) + "\n" for x in records))
+
+    def test_median_report_time(self):
+        self.big_run()
+        out = self.report()
+        self.assertEqual((len(out["tasks"]), sum(len(t["attempts"]) for t in out["tasks"])), (30, 90))
+        self.assertGreater(out["run"]["cost"], 0)
+        times = []
+        for _ in range(5):
+            began = time.perf_counter()
+            self.report()
+            times.append(time.perf_counter() - began)
+        median = statistics.median(times)
+        print("hsk report, 30 tasks, warm cache: median %.0f ms" % (median * 1000), file=sys.stderr)
+        self.assertLess(median, 0.5)
 
 
 if __name__ == "__main__":

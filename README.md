@@ -108,6 +108,9 @@ same way and is never a pass. The run is not complete until every `verify` has p
 skills call it; you rarely need to. Every command reads the config itself, prints one line of compact JSON
 and exits non-zero with a one-line reason. `tasks.py` stays the only reader and writer of the tasks file.
 
+- `hsk report <tasks-file>`: the whole run as one JSON line, read-only (apart from its cost cache).
+- `hsk runs`: every known run as one JSON line, the latest changed first.
+
 | Commands | Used by |
 |---|---|
 | `dispatch`, `wait`, `settle`, `triage`, `answer`, `end` | the `run` coordinator: start a task (fresh or hand-over), wait for its report, run the gate and the failure ladder |
