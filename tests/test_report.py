@@ -18,7 +18,9 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "skills", "run", "scripts"))
 import ledger  # noqa: E402
 import tasks  # noqa: E402
-import test_hsk_run  # noqa: E402  (the module, so its tests are not collected again here)
+import test_driver  # noqa: E402  (modules, so their tests are not collected again here)
+import test_hsk_run  # noqa: E402
+import test_watch  # noqa: E402
 from test_hsk import COORD, HSK, Env, entry, write  # noqa: E402
 
 MOD = "herdr-spec-kit-control-room"
@@ -130,6 +132,8 @@ class RunMeta(unittest.TestCase):
 
 
 PR = "https://github.com/o/r/pull/87"
+RUNNING_HERE = ("repo . · tier haiku · effort low · gate cmd:true · status running · term f1 · owner t0"
+                " · attempts haiku:low")
 RUN_KEYS = {"key", "title", "tasks_file", "spec", "paused", "pause_why", "budget", "cost", "coordinator", "live",
             "changed_at", "finished_at"}
 GROUP_KEYS = {"worker", "worktree", "branch", "pr", "pr_number", "pr_state"}
@@ -780,6 +784,190 @@ class Speed(ReportCase):
         median = statistics.median(times)
         print("hsk report, 30 tasks, warm cache: median %.0f ms" % (median * 1000), file=sys.stderr)
         self.assertLess(median, 0.5)
+
+
+class Events(test_driver.TickCase):
+    """One line in events.jsonl per attempt start, hand-over, report, gate, escalation and so on."""
+
+    rules = test_hsk_run.Run.rules
+    add_rules = test_hsk_run.Run.add_rules
+    state = test_hsk_run.Run.state
+    report = test_hsk_run.Run.report  # the handoff and report marker a fake agent leaves
+    handoff = test_hsk_run.Run.handoff
+    submitted = staticmethod(test_hsk_run.Run.submitted)
+    hsk = test_hsk_run.Run.hsk
+    plan_tasks = test_hsk_run.Run.tasksfile  # briefs with a branch, for dispatch
+    group = test_hsk_run.Run.group
+    hand_over = test_hsk_run.Run.hand_over
+    session = test_driver.Budget.session
+    live = test_driver.Budget.live
+
+    SOLO = "repo . · tier haiku · effort low · gate %s · status pending"
+
+    def setUp(self):
+        super().setUp()
+        self.fake = self.hc_state
+        self.n = 0
+        self.rules([])
+
+    def group(self, e1, e2):
+        tasksfile, self.tasksfile = self.tasksfile, self.plan_tasks
+        try:
+            test_hsk_run.Run.group(self, e1, e2)
+        finally:
+            self.tasksfile = tasksfile
+
+    def lines(self, name, task=None):
+        """The new lines of event `name`, without their time. The tick's step records have a `step`."""
+        return [{k: v for k, v in e.items() if k != "time"} for e in self.events()
+                if e.get("event") == name and "step" not in e and task in (None, e.get("task"))]
+
+    def line(self, name, by, task="T1", **fields):
+        return dict({"event": name, "task": task, "by": by}, **fields)
+
+    def start(self, gate="cmd:true", rules=(), transcript=False):
+        """Dispatch T1, its agent reporting done at once; wait for the report."""
+        self.plan_tasks([self.SOLO % gate])
+        self.rules([{"on": "run", "name": "^t1-", "once": True, "write": self.report(1), "status": "done",
+                     "turn_add": 1}] + list(rules))
+        session = self.hsk("dispatch", self.tasks, "T1")["session"]
+        if transcript:
+            self.e.transcript(session, ['{"type": "user"}'])
+        self.hsk("wait", self.tasks, "T1")
+        return session
+
+    def test_dispatched_by_a_fresh_start(self):
+        self.start()
+        self.assertEqual(self.lines("dispatched"),
+                         [self.line("dispatched", "dispatch", tier="haiku", effort="low", attempt=1)])
+
+    def test_dispatched_by_a_warm_resume(self):
+        _, out = self.hand_over(e2="medium", transcript=True)
+        self.assertIn("resumed", out)
+        self.assertEqual(self.lines("dispatched", "T2"),
+                         [self.line("dispatched", "dispatch", "T2", tier="haiku", effort="medium", attempt=1)])
+        self.assertEqual(self.lines("handover"), [])
+
+    def test_dispatched_by_a_retry_on_the_same_agent_and_report_shows_each_start(self):
+        self.start("cmd:false", [{"on": "send", "match": "gate: fail", "status": "working", "turn_add": 1}])
+        self.assertEqual(self.hsk("settle", self.tasks, "T1")["event"], "retry")
+        self.assertEqual(self.lines("dispatched")[1:],
+                         [self.line("dispatched", "dispatch", tier="haiku", effort="low", attempt=2)])
+        times = [e["time"] for e in self.events() if e.get("event") == "dispatched"]
+        [task] = self.hsk("report", self.tasks)["tasks"]
+        self.assertEqual([a["started"] for a in task["attempts"]], times)
+
+    def test_dispatched_by_a_retry_that_resumes_at_the_next_effort(self):
+        self.start("cmd:false", [{"on": "run", "name": "^t1-", "status": "working"}], transcript=True)
+        self.assertIn("resumed", self.hsk("settle", self.tasks, "T1"))
+        self.assertEqual(self.lines("dispatched")[1:],
+                         [self.line("dispatched", "dispatch", tier="haiku", effort="medium", attempt=2)])
+
+    def test_handover(self):
+        _, out = self.hand_over()
+        self.assertTrue(out["handover"])
+        self.assertEqual(self.lines("handover"), [self.line(
+            "handover", "dispatch", "T2", tier="haiku", effort="low", attempt=1, cleared=False)])
+        self.assertEqual(self.lines("dispatched", "T2"), [])
+
+    def test_reported(self):
+        self.tasksfile([RUNNING_HERE])
+        self.hsk("finish", self.tasks, "T1", "--status", "blocked", stdin="# T1 handoff\nwhy\n")
+        self.assertEqual(self.lines("reported"), [self.line("reported", "finish", status="blocked")])
+        self.hsk("finish", self.tasks, "T1", "--status", "done", stdin="# T1 handoff\nok\n")
+        self.assertEqual(self.lines("reported")[1:], [self.line("reported", "finish", status="done")])
+
+    def test_gate_by_the_cmd_gate(self):
+        self.start()
+        self.assertEqual(self.hsk("settle", self.tasks, "T1")["event"], "pass")
+        self.assertEqual(self.lines("gate"), [self.line("gate", "settle", result="pass")])
+
+    def test_gate_fail_comes_before_the_retry(self):
+        self.start("cmd:false", [{"on": "send", "match": "gate: fail", "status": "working", "turn_add": 1}])
+        self.hsk("settle", self.tasks, "T1")
+        self.assertEqual(self.lines("gate"), [self.line("gate", "settle", result="fail")])
+        names = [e.get("event") for e in self.events() if e.get("event") in ("gate", "dispatched")]
+        self.assertEqual(names, ["dispatched", "gate", "dispatched"])
+
+    def test_gate_by_gate_result(self):
+        self.tasksfile([RUNNING_HERE])
+        self.hsk("settle", self.tasks, "T1", "--gate-result", "pass")
+        self.assertEqual(self.lines("gate"), [self.line("gate", "settle", result="pass")])
+
+    def test_escalated(self):
+        triage = os.path.join(self.handoffs, "T1-triage.md")
+        self.start("cmd:false", [
+            {"on": "run", "name": "^t1-", "once": True, "delay": 0.1, "status": "done", "turn_add": 1,
+             "write": self.report(1)},
+            {"on": "run", "name": "^triage-", "write": self.submitted(triage, "class: capability\nwrong\n"),
+             "status": "done", "turn_add": 1},
+            {"on": "run", "name": "^t1-", "status": "working"}], transcript=True)
+        self.hsk("settle", self.tasks, "T1")
+        self.hsk("wait", self.tasks, "T1")
+        self.assertEqual(self.hsk("settle", self.tasks, "T1")["event"], "escalated")
+        self.assertEqual(self.lines("escalated"), [self.line(
+            "escalated", "escalate", triage="capability", **{"from": "haiku", "to": "sonnet"})])
+        self.assertEqual([(x["tier"], x["attempt"]) for x in self.lines("dispatched")],
+                         [("haiku", 1), ("haiku", 2), ("sonnet", 3)])
+
+    def test_answered_without_the_words(self):
+        self.live(status="done")
+        self.tasksfile([RUNNING_HERE.replace("status running", "status blocked")])
+        self.hsk("answer", self.tasks, "T1", stdin="the secret words\n")
+        self.assertEqual(self.lines("answered"), [self.line("answered", "answer")])
+        self.assertNotIn("secret", json.dumps(self.events()))
+
+    def merged_prs(self, commit=None):
+        state = {"prs": {test_watch.URL % 1: test_watch.fake_gh.pr(
+            test_watch.URL % 1, state="MERGED", mergedAt=test_watch.MERGED_AT,
+            mergeCommit={"oid": test_watch.MERGE_SHA}, contexts=self.green())}}
+        if commit is not None:
+            state["commits"] = {test_watch.MERGE_SHA: commit}
+        write(self.gh_state, json.dumps(state))
+
+    def merged_line(self):
+        return self.line("merged", "watch", pr=test_watch.URL % 1, sha=test_watch.MERGE_SHA)
+
+    def test_merged(self):
+        self.tasksfile([test_watch.waiting(1, "done")])
+        self.merged_prs()
+        self.assertEqual(self.watch("--once")["event"], "merged")
+        self.assertEqual(self.lines("merged"), [self.merged_line()])
+
+    def test_merged_once_the_merge_commit_checks_pass(self):
+        self.tasksfile([test_watch.waiting(1) + " · after_merge main_ci"])
+        self.merged_prs([])
+        self.watch("--once")
+        self.assertEqual(self.lines("merged"), [])
+        self.merged_prs(self.green())
+        self.assertEqual(self.watch("--once")["event"], "main_passed")
+        self.assertEqual(self.lines("merged"), [self.merged_line()])
+
+    def test_merged_when_the_checks_already_passed_at_the_merge(self):
+        self.tasksfile([test_watch.waiting(1) + " · after_merge main_ci"])
+        self.merged_prs(self.green())
+        self.assertEqual(self.watch("--once")["event"], "main_passed")
+        self.assertEqual(self.lines("merged"), [self.merged_line()])
+
+    def test_verified(self):
+        self.tasksfile(["repo . · tier haiku · effort low · gate pr · verify cmd:true · status done · pr %s"
+                        " · merged 2026-12-11T10:00:00Z" % (test_watch.URL % 1)])
+        self.assertEqual(self.tick()["step"], "verify")
+        self.assertEqual(self.lines("verified"), [self.line("verified", "tick")])
+
+    def test_budget_blocked(self):
+        self.session("worker", 6, task="T1")
+        self.tasksfile([test_driver.RUNNING])
+        self.live()
+        self.assertEqual(self.tick()["event"], "budget_cap")
+        self.assertEqual(self.lines("budget_blocked"),
+                         [self.line("budget_blocked", "budget_cap", None, blocked=["T1"])])
+
+    def test_paused_and_resumed_stay_one_line_each(self):
+        self.tasksfile([RUNNING_HERE.replace("status running", "status pending")])
+        self.hsk("pause", self.tasks)
+        self.hsk("resume", self.tasks)
+        self.assertEqual((len(self.lines("paused")), len(self.lines("resumed"))), (1, 1))
 
 
 if __name__ == "__main__":

@@ -699,6 +699,18 @@ def log_dispatching(tf, t, escalate):
     watch.log_event(run_key(tf), record)
 
 
+def log_task(tf, event, tid, by, **fields):
+    """One line for the control room's trail and ticker. It has no `step` key: that is the tick's record."""
+    watch.log_event(run_key(tf), dict({"event": event, "task": tid, "by": by}, **fields))
+
+
+def log_attempt(path, tid, token, event="dispatched", by="dispatch", **fields):
+    """An attempt began: call after its token is on the task line, so `attempt` is its number."""
+    tf, t = load(path, tid)
+    tier, _, effort = token.partition(":")
+    log_task(tf, event, tid, by, tier=tier, effort=effort or None, attempt=len(tokens(t)), **fields)
+
+
 def dispatch(path, tid, cfg, escalate=False, context=None):
     """Start a task's attempt: a hand-over to the group's live agent (or a warm --resume when effort
     changes while carrying context), else a fresh agent. No /effort is ever sent: it saves the level as
@@ -762,6 +774,7 @@ def dispatch(path, tid, cfg, escalate=False, context=None):
                     token = (last[0] or tier) + (":" + effort if effort else "")
                     tset(path, tid, status="running", attempts="+" + token, owner=me, term=term, tab="",
                          started=start, session=session, triage="")
+                    log_attempt(path, tid, token)
                     save_wait(tf, t, kind="report", turn=0, since_ts=start_ts)
                     return started_event(term, token, branch, session, res, info, handover=True,
                                          cleared=False, resumed=latest)
@@ -776,6 +789,7 @@ def dispatch(path, tid, cfg, escalate=False, context=None):
     token = tier + (":" + effort if effort else "")
     tset(path, tid, status="running", attempts="+" + token, owner=me, term=term, tab="", started=start,
          session=session, triage="")
+    log_attempt(path, tid, token)
     save_wait(tf, t, kind="report", turn=0, since_ts=start_ts)
     return started_event(term, token, branch, session, res, info)
 
@@ -796,6 +810,7 @@ def handover(path, tf, t, o, term, effort, branch, prev, last, carry=True, clear
     token = tier + (":" + effort if effort else "")
     tset(path, t.id, status="running", attempts="+" + token, owner=owner(), term=term, tab="", started=start,
          session=(prev.get("session") if prev else "") or "", triage="")
+    log_attempt(path, t.id, token, event="handover", by="dispatch", cleared=not carry)
     save_wait(tf, t, kind="report", turn=turn, since_ts=start_ts)
     extra = {"handover": True, "cleared": not carry}
     if not carry and clear_why:
@@ -957,6 +972,7 @@ def fail_task(path, tid, cfg, result, gate=None):
             turn = hcio.send(o["term"], msg)
             token = "%s:%s" % (tier, cur) if eff else tier
             tset(path, tid, attempts="+" + token, started=start, triage="")
+            log_attempt(path, tid, token)
             save_wait(tf, t, kind="report", turn=turn, since_ts=start_ts)
             return {"event": "retry", "task": tid, "attempt": token, "note": "effort raise skipped (no session)"}
         # Step 2 keeps the context and raises effort: end the agent and resume its latest session (the
@@ -982,6 +998,7 @@ def fail_task(path, tid, cfg, result, gate=None):
         # The session the agent now runs (and keys its busy marker on).
         tset(path, tid, attempts="+" + token, term=term, owner=owner(), started=start, session=new_session,
              triage="")
+        log_attempt(path, tid, token)
         # A new terminal: its turn count starts at 0, so 0 is the baseline.
         save_wait(tf, t, kind="report", turn=0, since_ts=start_ts)
         return started_event(term, token, o["branch"], new_session, res, info, event_="retry", **extra)
@@ -1083,6 +1100,9 @@ def escalate(path, tid, cfg, cls, triage_path):
     res = dispatch(path, tid, cfg, escalate=True, context=" ".join(ctx))
     res.update(class_=cls, reset=rs)
     res["class"] = res.pop("class_")
+    if res.get("event") in ("started", "dialog"):  # the tier-up attempt began
+        log_task(tf, "escalated", tid, "escalate", triage=cls,
+                 **{"from": tier, "to": tasks.TIERS[tasks.TIERS.index(tier) + 1]})
     if res.get("event") == "started":
         res["event"] = "escalated"
     return res
@@ -1100,6 +1120,7 @@ def settle(path, tid, cfg, gate_result=None, timeout=1800):
     if driver.fixing(tf, t):
         return driver.settle_fix(path, tid)
     if gate_result:
+        log_task(tf, "gate", tid, "settle", result=gate_result)
         return pass_task(path, tid) if gate_result == "pass" else fail_task(path, tid, cfg, "fail")
     if not o["handoff_exists"]:
         raise Fail("no handoff at %s" % o["handoff"])
@@ -1112,6 +1133,7 @@ def settle(path, tid, cfg, gate_result=None, timeout=1800):
     kind = (o["gate"] or {}).get("kind")
     if kind == "cmd":
         code, g = call_tasks(tasks.cmd_gate, tf, tid, timeout)
+        log_task(tf, "gate", tid, "settle", result="pass" if g.get("passed") else "fail")
         return pass_task(path, tid) if g.get("passed") else fail_task(path, tid, cfg, "fail", g)
     if kind == "pr":
         pr = m.group(1) if m else o["pr"]
@@ -1224,6 +1246,7 @@ def cmd_answer(a, cfg):
     turn = hcio.send(o["term"], words)
     tset(a.file, a.id, status="running")
     driver.inbox_clear(run_key(tf), a.id)
+    log_task(tf, "answered", a.id, "answer")
     # The wait window and its cap run from the answer, not from the attempt's start.
     save_wait(tf, t, kind="report", turn=turn, since_ts=since_ts)
     out({"ok": True, "task": a.id, "sent": len(words), "next": "python3 %s wait %s %s" % (HSK, o["tasks"], a.id)})
@@ -1279,6 +1302,7 @@ def cmd_finish(a, cfg):
     # The report: written only after every check passed, so the coordinator never settles on a
     # handoff that finish would refuse.
     write_marker(report_marker(tf, t), status=a.status)
+    log_task(tf, "reported", t.id, "finish", status=a.status)
     out({"ok": True, "path": tf.handoff_path(t), "next": NO_TIMERS})
     return 0
 
