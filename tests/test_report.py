@@ -3,6 +3,7 @@
 Run from the repo root: python3 -m unittest discover -s tests -v
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -16,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "skills", "run", "scripts
 import ledger  # noqa: E402
 import tasks  # noqa: E402
 import test_hsk_run  # noqa: E402  (the module, so its tests are not collected again here)
-from test_hsk import write  # noqa: E402
+from test_hsk import COORD, entry, write  # noqa: E402
 
 LINE = "repo %s · tier haiku · effort low · gate cmd:true · status pending"
 
@@ -123,6 +124,191 @@ class RunMeta(unittest.TestCase):
             ledger.record_run(tasks.TasksFile(self.tasks))
             self.assertEqual(ledger.read_run_meta("p"), self.expected())
             self.assertIsNone(ledger.read_run_meta("other"))
+
+
+PR = "https://github.com/o/r/pull/87"
+RUN_KEYS = {"key", "title", "tasks_file", "spec", "paused", "pause_why", "budget", "cost", "coordinator", "live",
+            "changed_at", "finished_at"}
+GROUP_KEYS = {"worker", "worktree", "branch", "pr", "pr_number", "pr_state"}
+TASK_KEYS = {"id", "title", "tier", "effort", "status", "worker", "needs", "pr", "pr_number", "pr_state", "merge",
+             "merged", "verified", "term", "started", "ctx_pct", "cost", "waiting_on", "triage", "attempts",
+             "last_handoff_line"}
+ATTEMPT_KEYS = {"tier", "effort", "result", "cost", "started", "ended", "triage"}
+SESSION = "99999999-2222-3333-4444-555555555555"
+
+
+class ReportCase(unittest.TestCase):
+    setUp = test_hsk_run.Run.setUp
+    rules = test_hsk_run.Run.rules
+    tasksfile = test_hsk_run.Run.tasksfile
+    hsk = test_hsk_run.Run.hsk
+
+    def state_path(self, *parts):
+        return os.path.join(self.e.state, "herdr-spec-kit", *parts)
+
+    def fixture(self):
+        """Every status, a two-task worker group with a PR, merge and verify edges, three attempts."""
+        base = "repo . · tier haiku · effort low · gate pr · "
+        self.tasksfile([
+            "worker W1 · " + base + "status done · pr %s · merged 2026-12-01T09:00:00Z" % PR,
+            "needs T1 · worker W1 · " + base + "status accepted · pr " + PR,
+            "needs T1@merged · " + base + "status running · term t7 · started 2026-12-01T12:00:00Z · session %s"
+            " · triage gate · attempts haiku:low>sonnet:medium>opus:high" % SESSION,
+            "needs T2@verified · " + base + "status pending",
+            base + "status waiting · pr https://github.com/o/r/pull/88",
+            base + "status blocked",
+        ])
+        write(os.path.join(self.spec_dir, "specs", "p-spec.md"), "# Spec\n")
+        write(os.path.join(self.handoffs, "T1.md"), "# T1 handoff\n**Status:** done\n  last words  \n\n")
+        write(os.path.join(self.handoffs, ".T2.watch.json"), json.dumps({"stage": "review"}))
+        write(os.path.join(self.handoffs, ".T5.watch.json"), json.dumps({"stage": "checks", "summary": "CI running"}))
+        self.worktree = os.path.join(self.e.root, "wt")
+        os.makedirs(self.worktree)
+        write(os.path.join(self.handoffs, ".T1.worktree"), self.worktree + "\n")
+        attempt = {"spec": "p", "role": "worker", "task": "T3"}
+        write(self.state_path("ledger.jsonl"), "".join(json.dumps(dict(attempt, **kw)) + "\n" for kw in (
+            {"attempt": 1, "dollars": 0.5, "result": "fail", "minutes": 2, "triage": "gate"},
+            {"attempt": 2, "dollars": 0.25, "result": "timeout", "minutes": 1.5},
+            {"attempt": 1, "dollars": 9, "result": "pass", "spec": "other"})))
+        events = [{"time": "2026-12-01T10:%02d:00Z" % i, "task": "T1", "event": "n%d" % i} for i in range(55)]
+        events.insert(1, {"time": "2026-12-01T10:00:30Z", "task": "T3", "event": "dispatched", "attempt": 1})
+        write(self.state_path("runs", "p", "events.jsonl"),
+              "".join(json.dumps(x) + "\n" for x in events) + "not json\n")
+        write(self.state_path("runs", "p", "sessions.jsonl"), "".join(json.dumps(x) + "\n" for x in (
+            {"role": "coordinator", "session": "old", "program": "claude", "since": "2026-12-01T08:00:00Z",
+             "until": None, "term": "t1"},
+            {"role": "coordinator", "session": "old", "until": "2026-12-01T08:30:00Z", "close": True},
+            {"role": "coordinator", "session": COORD, "program": "claude", "since": "2026-12-01T09:00:00Z",
+             "until": None, "term": "t2"})))
+        self.e.transcript(COORD, [entry("r1", "2026-12-01T09:10:00Z", out=100000)])
+        write(self.state_path("sessions", SESSION + ".json"), json.dumps({"cost": 2.0, "context_pct": 40}))
+        self.e.config("[run]\nmax_run_dollars = 10\n")
+
+    def report(self, **kw):
+        out = self.hsk("report", self.tasks, **kw)
+        self.assertEqual(out["v"], 1)
+        return out
+
+
+class Report(ReportCase):
+    def test_run(self):
+        self.fixture()
+        out = self.report()
+        self.assertEqual(set(out), {"v", "run", "groups", "tasks", "needs_you", "events"})
+        run = out["run"]
+        self.assertEqual(set(run), RUN_KEYS)
+        self.assertEqual((run["key"], run["title"], run["tasks_file"]), ("p", "T", self.tasks))
+        self.assertEqual(run["spec"], os.path.join(self.spec_dir, "specs", "p-spec.md"))
+        self.assertEqual((run["paused"], run["pause_why"], run["live"], run["finished_at"]),
+                         (False, None, False, None))
+        self.assertEqual(run["coordinator"], {"term": "t2", "window_open": True})
+        self.assertEqual(run["budget"]["cap"], 10)
+        self.assertGreater(run["budget"]["spent"], 0)
+        self.assertGreater(run["cost"], 0)
+        self.assertEqual(run["changed_at"], "2026-12-01T10:54:00Z")
+        self.assertEqual(out["needs_you"], [])
+        write(os.path.join(self.plans, ".p.pause"), "x\n")
+        self.assertTrue(self.report()["run"]["paused"])
+
+    def test_groups_and_tasks(self):
+        self.fixture()
+        out = self.report()
+        [group] = out["groups"]
+        self.assertEqual(group, {"worker": "W1", "worktree": self.worktree, "branch": "p/T1", "pr": PR,
+                                 "pr_number": 87, "pr_state": "review"})
+        self.assertEqual(set(group), GROUP_KEYS)
+        tasks_ = {t["id"]: t for t in out["tasks"]}
+        self.assertEqual(list(tasks_), ["T1", "T2", "T3", "T4", "T5", "T6"])
+        for t in tasks_.values():
+            self.assertEqual(set(t), TASK_KEYS, t["id"])
+        self.assertEqual([t["status"] for t in tasks_.values()],
+                         ["done", "accepted", "running", "pending", "waiting", "blocked"])
+        t1, t3 = tasks_["T1"], tasks_["T3"]
+        self.assertEqual((t1["title"], t1["tier"], t1["effort"], t1["worker"], t1["merge"]),
+                         ("Task 1", "haiku", "low", "W1", "never"))
+        self.assertEqual((t1["pr_number"], t1["pr_state"], t1["merged"], t1["last_handoff_line"]),
+                         (87, "merged", "2026-12-01T09:00:00Z", "last words"))
+        self.assertEqual((tasks_["T5"]["pr_number"], tasks_["T5"]["pr_state"]), (88, "checks"))
+        self.assertEqual((t3["term"], t3["started"], t3["triage"], t3["ctx_pct"], t3["cost"], t3["verified"]),
+                         ("t7", "2026-12-01T12:00:00Z", "gate", 40, 2.0, None))
+        self.assertEqual(t3["needs"], [{"id": "T1", "at": "merged", "met": True}])
+        self.assertEqual(tasks_["T4"]["needs"], [{"id": "T2", "at": "verified", "met": False}])
+        self.assertEqual(tasks_["T2"]["needs"], [{"id": "T1", "at": None, "met": True}])
+
+    def test_attempts(self):
+        self.fixture()
+        attempts = self.report()["tasks"][2]["attempts"]
+        for a in attempts:
+            self.assertEqual(set(a), ATTEMPT_KEYS)
+        self.assertEqual([(a["tier"], a["effort"], a["result"], a["cost"], a["triage"]) for a in attempts],
+                         [("haiku", "low", "fail", 0.5, "gate"), ("sonnet", "medium", "timeout", 0.25, None),
+                          ("opus", "high", "running", None, None)])
+        self.assertEqual([(a["started"], a["ended"]) for a in attempts],
+                         [("2026-12-01T10:00:30Z", "2026-12-01T10:02:30Z"), (None, None),
+                          ("2026-12-01T12:00:00Z", None)])
+
+    def test_waiting_on_is_the_boards_note(self):
+        self.fixture()
+        notes = {t["id"]: t["waiting_on"] for t in self.report()["tasks"]}
+        self.assertEqual(notes, {"T1": None, "T2": None, "T3": None, "T4": "PR " + PR, "T5": "CI running",
+                                 "T6": "person"})
+        board = subprocess.run([sys.executable, os.path.join(test_hsk_run.SCRIPTS, "tasks.py"), "board", self.tasks],
+                               capture_output=True, text=True, env=self.e.env).stdout.splitlines()
+        for tid, note in notes.items():
+            if note:
+                [line] = [x for x in board if x.startswith(tid + " ")]
+                self.assertIn(note, line)
+
+    def test_events_are_the_last_50_newest_first(self):
+        self.fixture()
+        events = self.report()["events"]
+        self.assertLessEqual(len(events), 50)
+        self.assertEqual((events[0]["event"], events[1]["event"]), ("n54", "n53"))
+
+    def test_a_bad_pr_toml_gives_a_null_merge_policy(self):
+        self.tasksfile([LINE % "."])
+        write(os.path.join(self.e.root, "xdg", "herdr-spec-kit", "gates", "pr.toml"), "[nope]\n")
+        self.assertIsNone(self.report()["tasks"][0]["merge"])
+
+    def test_a_tasks_file_that_never_ran(self):
+        self.tasksfile([LINE % "."])
+        out = self.report()
+        self.assertFalse(os.path.exists(self.e.state))
+        self.assertEqual(out["run"]["coordinator"], {"term": None, "window_open": False})
+        self.assertEqual((out["groups"], out["events"], out["tasks"][0]["attempts"]), ([], [], []))
+        self.assertRegex(out["run"]["changed_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_grammar_errors_fail(self):
+        write(self.tasks, "- [ ] no id here\n")
+        code, _, err = self.e.hsk("report", self.tasks)
+        self.assertEqual(code, 1)
+        self.assertIn("grammar", err)
+
+
+class ReadOnly(ReportCase):
+    def snapshot(self):
+        out = {}
+        for top in (self.spec_dir, self.e.state):
+            for folder, dirs, files in os.walk(top):
+                for name in dirs:
+                    out[os.path.join(folder, name)] = None
+                for name in files:
+                    path = os.path.join(folder, name)
+                    st = os.stat(path)
+                    with open(path, "rb") as f:
+                        out[path] = (st.st_size, st.st_mtime_ns, hashlib.sha1(f.read()).hexdigest())
+        return out
+
+    def test_report_changes_nothing_and_starts_no_program(self):
+        self.fixture()
+        log = os.path.join(self.e.root, "shims.log")
+        shims = os.path.join(self.e.root, "shims")
+        for name in ("hc", "gh", "git"):
+            write(os.path.join(shims, name), '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' % (name, log), 0o755)
+        before = self.snapshot()
+        self.report(env={"PATH": shims + os.pathsep + self.e.env["PATH"]})
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(os.path.exists(log))
 
 
 if __name__ == "__main__":

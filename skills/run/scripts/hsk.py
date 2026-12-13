@@ -15,6 +15,7 @@ the only reader and writer of the tasks file; hsk imports it. Standard library o
     hsk fix <tasks-file> T<n> [--yes]               one fix round on a PR whose checks or pr.md turn failed
     hsk merge <tasks-file> T<n> [--yes]             re-check a ready PR on the forge, then merge or enqueue it
     hsk tick <tasks-file>                           one step of the run (inside Herdr or from cron), then exit
+    hsk report <tasks-file>                         the whole run as one JSON line; read-only (report.py)
 
 Exit codes: 0 ok, 1 usage or a refused step, 2 bad config, 3 the agent or gate failed (see output).
 """
@@ -40,6 +41,7 @@ import adapters  # noqa: E402
 import hcio  # noqa: E402
 import kitconfig  # noqa: E402
 import ledger  # noqa: E402
+import report  # noqa: E402
 import tasks  # noqa: E402
 import watch  # noqa: E402
 
@@ -1105,6 +1107,14 @@ def cmd_merge(a, cfg):
     return 0
 
 
+def cmd_report(a, cfg):
+    tf = tasks.TasksFile(a.file)
+    if tf.errors:
+        raise Fail("%s has grammar errors; run tasks.py lint" % a.file)
+    out(report.build(tf, cfg))
+    return 0
+
+
 def cmd_tick(a, cfg):
     out(driver.tick(a.file, cfg))
     return 0
@@ -1853,6 +1863,9 @@ def parser():
     s.add_argument("file")
     s.add_argument("--once", action="store_true", help="poll each PR once, then print an event or pending")
     s.set_defaults(fn=cmd_watch)
+    s = sub.add_parser("report", help="the whole run as one JSON line: groups, tasks, costs and events; read-only")
+    s.add_argument("file")
+    s.set_defaults(fn=cmd_report)
     s = sub.add_parser("tick", help="look at the run once, take one step (settle, PR event, dispatch, verify), "
                                     "record it and exit; works outside Herdr (cron, a timer)")
     s.add_argument("file")

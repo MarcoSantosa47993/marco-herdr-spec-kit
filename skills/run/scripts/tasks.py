@@ -1176,6 +1176,16 @@ def worktree_marker(tf, t):
     return os.path.join(os.path.dirname(tf.handoff_path(t)), ".%s.worktree" % tf.group(t)[0].id)
 
 
+def worktree_of(tf, t):
+    """The group's recorded worktree root while that folder exists, else None. Runs no git."""
+    try:
+        with open(worktree_marker(tf, t), encoding="utf-8") as f:
+            path = f.read().strip()
+    except OSError:
+        return None
+    return path if os.path.isdir(path) else None
+
+
 def herdr_worktrees_config():
     """[worktrees] directory from Herdr's config.toml, if present and readable."""
     path = os.environ.get("HERDR_CONFIG_PATH")
@@ -2336,31 +2346,39 @@ def merge_wait_pr(tf, nid, kind):
     return pred.get("pr") if kind == "merged" else verify_pr(tf, pred)
 
 
-def board_lines(tf):
-    dollars, seen = ledger_dollars(tf)
+def waits(tf):
+    """{task id: what it waits on}, as the board shows it."""
     tasks = tf.tasks()
     status = {t.id: t.get("status") for t in tasks}
-    waits = {}
+    res = {}
     for t in tasks:
         if status[t.id] == "pending":
             unmet = [i for i, k in t.needs() if status.get(i) not in PASSED]
             if unmet:
-                waits[t.id] = ", ".join(unmet)
+                res[t.id] = ", ".join(unmet)
             else:
                 prs = [merge_wait_pr(tf, i, k) for i, k in t.needs()]
                 prs = [pr for pr in prs if pr]
                 if prs:
-                    waits[t.id] = "PR " + prs[0]
+                    res[t.id] = "PR " + prs[0]
         elif status[t.id] in PASSED and t.get("verify") and not t.get("verified"):
-            waits[t.id] = "PR " + (verify_pr(tf, t) or "-")
+            res[t.id] = "PR " + (verify_pr(tf, t) or "-")
         elif status[t.id] == "blocked":
-            waits[t.id] = "person"
+            res[t.id] = "person"
         elif status[t.id] == "waiting":
             w = read_json(os.path.join(os.path.dirname(tf.handoff_path(t)), ".%s.watch.json" % t.id)) or {}
             if isinstance(w.get("summary"), str) and w["summary"].strip():
-                waits[t.id] = w["summary"].strip()
+                res[t.id] = w["summary"].strip()
             elif t.get("pr"):
-                waits[t.id] = "PR " + t.get("pr")
+                res[t.id] = "PR " + t.get("pr")
+    return res
+
+
+def board_lines(tf):
+    dollars, seen = ledger_dollars(tf)
+    tasks = tf.tasks()
+    status = {t.id: t.get("status") for t in tasks}
+    notes = waits(tf)
     out = [run_header(tf)]
     inbox = read_inbox(tf)
     if inbox and inbox.get("say"):
@@ -2371,7 +2389,7 @@ def board_lines(tf):
         tier = t.get("tier") or "?"
         if t.get("effort"):
             tier += ":" + t.get("effort")
-        note = waits.get(t.id, "")
+        note = notes.get(t.id, "")
         budget = brief_budget(tf, t)
         if cost is not None and budget and cost >= 2 * budget:
             note = ("%s  " % note if note else "") + "%.1f× budget" % (cost / budget)
