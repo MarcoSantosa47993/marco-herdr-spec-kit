@@ -286,7 +286,9 @@ export default class ControlRoom extends View {
     this.close();
     this.open = { key: row.key };
     if (row.kind === "answer") {
-      const input = InputState.new({ placeholder: `Answer for ${row.task}` });
+      // A failed send's words come back to try again.
+      const input = InputState.new(
+        { placeholder: `Answer for ${row.task}`, value: row.sent?.draft ?? "" });
       input.on("submit", (_e, cx) => this.send(row.key, cx));
       input.focus();
       this.open.input = input;
@@ -298,14 +300,16 @@ export default class ControlRoom extends View {
   send(key, cx) {
     const row = this.needs().rows.find((r) => r.key === key);
     if (!row || row.disabled) return;
-    const text = sentence(row, this.open?.key === key ? this.open.input?.value() : undefined);
+    const draft = this.open?.key === key ? this.open.input?.value() : undefined;
+    const text = sentence(row, draft);
     if (text == null) return;
     const { term } = this.report.run.coordinator;
     this.close();
     this.sent[key] = { pending: true };
     cx.notify();
     cx.spawn(async (cx) => {
-      this.sent[key] = await deliver(hc, term, text);
+      const result = await deliver(hc, term, text);
+      this.sent[key] = result.error ? { ...result, draft } : result;
       cx.notify();
     });
   }
