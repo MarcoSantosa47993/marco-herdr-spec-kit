@@ -3,6 +3,8 @@
 // sentence into the coordinator's terminal. A click on a task peeks at its agent over the tab, so the
 // selected tab never changes. `hsk mod install` links this folder into Herdr.
 //
+// Along the bottom, a ticker lists the run's last events.
+//
 // It shows the focused space's run. The header switches to another live run, until focus moves to
 // another space.
 //
@@ -19,7 +21,7 @@ import {
 } from "herdr";
 import {
   MOD, graph, diff, matchRun, others, timeAgo, tabShown, hold, heldFlags, recount, costsAt, crossfade,
-  FLAG_MS, needsRows, rowKey, pruneSent, sentence, deliver, peekable,
+  FLAG_MS, needsRows, rowKey, pruneSent, sentence, deliver, peekable, ticker,
 } from "./model.js";
 import { layout, BOX, CHIP, fit, zoomAt } from "./layout.js";
 import { edgePath, strokePoints, dashPhase, DASH, PILL } from "./edges.js";
@@ -250,10 +252,14 @@ export default class ControlRoom extends View {
     this.counts = {}; // cost count-ups
     this.tints = {}; // each box's two colour layers
     this.expire = false; // flags were just held: redraw when they end
+    this.events = []; // the ticker's rows
+    this.entering = new Set(); // keys of rows drawn clear, to fade in
+    this.slide = false; // rows are entering: show them after their first draw
   }
 
   show(report) {
-    if (this.report?.run?.key !== report.run?.key) {
+    const same = this.report?.run?.key === report.run?.key;
+    if (!same) {
       this.manual = null;
       this.forget();
     } else {
@@ -266,6 +272,11 @@ export default class ControlRoom extends View {
     this.report = report;
     this.message = null;
     if (report.v !== 1) return;
+    const had = new Set(this.events.map((row) => row.key));
+    this.events = ticker(report.events);
+    // A run's first report is all old news: only later lines fade in.
+    this.entering = new Set(same ? this.events.filter((row) => !had.has(row.key)).map((row) => row.key) : []);
+    this.slide = this.entering.size > 0;
     this.sent = pruneSent(this.sent, this.file, report.needs_you);
     const listed = report.needs_you.map((item) => rowKey(this.file, item));
     if (this.open && !listed.includes(this.open.key)) this.close();
@@ -358,6 +369,15 @@ export default class ControlRoom extends View {
     if (this.expire) {
       this.expire = false;
       cx.timer.after(FLAG_MS, (cx) => this.refresh(cx));
+    }
+    if (this.slide) {
+      this.slide = false;
+      // A transition eases later changes only, so a new row is drawn clear once before it shows.
+      cx.spawn(async (cx) => {
+        await cx.sleep(50);
+        this.entering = new Set();
+        cx.notify();
+      });
     }
     this.redraw(cx);
   }
@@ -623,6 +643,20 @@ export default class ControlRoom extends View {
       .children(rows.map((row) => this.needRow(row)));
   }
 
+  // The run's events, newest first, under the graph.
+  tickerBar() {
+    if (this.report?.v !== 1 || !this.events.length) return null;
+    const t = theme();
+    return v_flex().id("ticker").w_full().flex_none().max_h(96).overflow_y_scroll()
+      .px(12).py(3).border_t(1).border_color(t.border).text_size(11)
+      .children(this.events.map((row) => div().id(`event-${row.key}`).flex().flex_none().items_center()
+        .gap(8).w_full().h(18)
+        .opacity(this.entering.has(row.key) ? 0 : 1).transition("opacity", EASE)
+        .child(div().flex_none().text_color(t.dim).child(row.time))
+        .child(div().flex_none().w(36).text_color(t.muted).child(row.task))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(row.text))));
+  }
+
   // Herdr's live data redraws the tab, so a change of space or of its terminals shows here.
   watchSpace(cx) {
     if (this.runs == null || this.retargeting) return;
@@ -641,10 +675,12 @@ export default class ControlRoom extends View {
     const { live, rows } = this.needs();
     const header = this.header(live);
     const bar = this.needsBar(rows);
+    const events = this.tickerBar();
     return v_flex().size_full().bg(theme().background).font_family(this.font)
       .when(header, (el) => el.child(header))
       .when(bar, (el) => el.child(bar))
-      .child(div().flex_1().w_full().min_h(0).child(this.canvas()));
+      .child(div().flex_1().w_full().min_h(0).child(this.canvas()))
+      .when(events, (el) => el.child(events));
   }
 
   canvas() {

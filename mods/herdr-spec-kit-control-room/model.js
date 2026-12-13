@@ -245,6 +245,55 @@ export function timeAgo(iso, now) {
   return `${Math.floor(minutes / 1440)}d ago`;
 }
 
+// ---- ticker: the run's events, newest first
+
+const agent = (e) => [e.tier, e.effort].filter(Boolean).join(":");
+
+// The kinds with more to say than their name, each only when the line has what it says.
+const SAID = {
+  dispatched: (e) => e.tier && `dispatched ${agent(e)} (attempt ${e.attempt})`,
+  handover: (e) => e.tier && `handover ${agent(e)} (attempt ${e.attempt})${e.cleared ? ", cleared" : ""}`,
+  reported: (e) => e.status && `reported ${e.status}`,
+  gate: (e) => e.result && `gate ${e.result}`,
+  escalated: (e) => e.from && `escalated ${e.from} → ${e.to} (${e.triage})`,
+  budget_blocked: (e) => ["budget blocked", e.blocked?.join(", ")].filter(Boolean).join(": "),
+};
+
+/** One line of events.jsonl as {time, task, text}. */
+export function tickerLine(event) {
+  const { time, task, why, status, stage, step } = event;
+  const name = event.event;
+  const said = SAID[name]?.(event);
+  const why1 = why ? String(why).split("\n")[0] : null;
+  return {
+    time: time ? new Date(time).toTimeString().slice(0, 8) : "",
+    task: task ?? "",
+    text: said || [name ?? status ?? stage ?? step ?? "event", why1].filter(Boolean).join(": "),
+  };
+}
+
+// The tick's step record, and a bare stage line, repeat the event written beside them (within two
+// lines: a merge after main CI writes `merged` between the two).
+function echo(e, i, events) {
+  const name = e.event ?? (e.status ? null : e.stage);
+  if (!name || (e.event && !e.step)) return false;
+  return events.slice(Math.max(0, i - 2), i + 3)
+    .some((o) => o !== e && !o.step && o.event === name && o.task === e.task);
+}
+
+/** The rows of a report's `events` (newest first): [{key, time, task, text}]. A key is the line itself
+ *  and how many like it are older, so it holds as newer lines arrive. */
+export function ticker(events = []) {
+  const seen = new Map();
+  const keys = events.map((e) => JSON.stringify(e)).reverse().map((line) => {
+    const n = seen.get(line) ?? 0;
+    seen.set(line, n + 1);
+    return `${n}|${line}`;
+  }).reverse();
+  return events.map((e, i) => (echo(e, i, events) ? null : { key: keys[i], ...tickerLine(e) }))
+    .filter(Boolean).slice(0, 50);
+}
+
 // ---- needs you: what waits on the person, and the one sentence each button sends the coordinator
 
 export const NOT_RUNNING = "Start the coordinator to act on this run.";

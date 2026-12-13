@@ -131,6 +131,23 @@ Agent CLIs are described in one table, `skills/run/scripts/adapters.py`: `claude
 `codex`. Only the `claude` row is verified. Unknowns in the others are marked `[verify]` there and fall back
 to the configured argv as it is.
 
+## Control room
+
+A Herdr tab that shows one run live:
+
+- **The graph:** a box per task, left to right by its `needs`, framed by worker group.
+- **The needs-you bar:** what waits on you: a PR to merge, checks to fix, a blocked task's question, a paused
+  run, an agent at a permission dialog.
+- **Peek:** click a task with a live agent to see it over the tab.
+- **Attempt trails:** one chip per attempt (tier and effort, result, cost, triage class); hover for its start
+  time and duration.
+- **Ticker:** the run's last events, newest first.
+
+Install it once with `python3 <plugin>/skills/run/scripts/hsk.py mod install`, then open it with
+`herdr-app do tab.new '{"mod":"herdr-spec-kit-control-room"}'`. It only reads `hsk runs` and `hsk report`.
+Every action on a run is one sentence typed into the coordinator's terminal, so it needs a running
+coordinator. More in [docs/run.md](docs/run.md#control-room).
+
 ## Status
 
 `plan` and `build` are built around the tasks-file contract, which `skills/run/scripts/tasks.py`
