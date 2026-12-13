@@ -16,6 +16,7 @@ the only reader and writer of the tasks file; hsk imports it. Standard library o
     hsk merge <tasks-file> T<n> [--yes]             re-check a ready PR on the forge, then merge or enqueue it
     hsk tick <tasks-file>                           one step of the run (inside Herdr or from cron), then exit
     hsk report <tasks-file>                         the whole run as one JSON line; read-only (report.py)
+    hsk runs                                        every known run as one JSON line; read-only
 
 Exit codes: 0 ok, 1 usage or a refused step, 2 bad config, 3 the agent or gate failed (see output).
 """
@@ -1115,6 +1116,11 @@ def cmd_report(a, cfg):
     return 0
 
 
+def cmd_runs(a, cfg):
+    out(report.runs(cfg))
+    return 0
+
+
 def cmd_tick(a, cfg):
     out(driver.tick(a.file, cfg))
     return 0
@@ -1866,6 +1872,8 @@ def parser():
     s = sub.add_parser("report", help="the whole run as one JSON line: groups, tasks, costs and events; read-only")
     s.add_argument("file")
     s.set_defaults(fn=cmd_report)
+    s = sub.add_parser("runs", help="every known run as one JSON line, the latest changed first; read-only")
+    s.set_defaults(fn=cmd_runs)
     s = sub.add_parser("tick", help="look at the run once, take one step (settle, PR event, dispatch, verify), "
                                     "record it and exit; works outside Herdr (cron, a timer)")
     s.add_argument("file")

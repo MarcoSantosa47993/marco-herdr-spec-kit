@@ -285,9 +285,9 @@ class Report(ReportCase):
 
 
 class ReadOnly(ReportCase):
-    def snapshot(self):
+    def snapshot(self, tops=None):
         out = {}
-        for top in (self.spec_dir, self.e.state):
+        for top in tops or (self.spec_dir, self.e.state):
             for folder, dirs, files in os.walk(top):
                 for name in dirs:
                     out[os.path.join(folder, name)] = None
@@ -468,6 +468,106 @@ class RunState(StateCase):
         self.assertTrue(self.run_info()["live"])
         self.task_lines("status done")
         self.assertFalse(self.run_info()["live"])
+
+RUN_ROW = {"key", "title", "tasks_file", "spec", "repos", "worktrees", "coordinator", "terms", "live", "changed_at",
+           "finished_at", "paused", "needs_you"}
+
+
+class Runs(ReportCase):
+    def add_run(self, key, lines, changed=None, meta=True):
+        """A throwaway spec folder with a tasks file, and the run.json and events the kit would leave."""
+        top = os.path.join(self.e.root, "work-" + key)
+        path = os.path.join(top, "plans", key + "-tasks.md")
+        write(path, test_hsk_run.HEADER + "".join("- [ ] [[x]] · T%d · %s\n" % (i + 1, x)
+                                                 for i, x in enumerate(lines)))
+        if meta:
+            write(self.state_path("runs", key, "run.json"),
+                  json.dumps({"tasks_file": path, "spec": None, "repos": [top]}))
+        if changed:
+            write(self.state_path("runs", key, "events.jsonl"), json.dumps({"time": changed}) + "\n")
+        return path
+
+    def runs(self, **kw):
+        out = self.hsk("runs", **kw)
+        self.assertEqual(out["v"], 1)
+        return out["runs"]
+
+    def by_key(self):
+        return {r["key"]: r for r in self.runs()}
+
+    def open_window(self, key, term="t5"):
+        write(self.state_path("runs", key, "sessions.jsonl"), json.dumps(
+            {"role": "coordinator", "session": COORD, "since": NINE, "until": None, "term": term}) + "\n")
+
+    def two_runs(self):
+        base = "repo . · tier haiku · gate pr · status "
+        a = self.add_run("a", ["worker W1 · " + base + "running · term t7", "worker W1 · " + base + "blocked · term t7",
+                               base + "pending · term t9"], changed=NINE)
+        plans = os.path.dirname(a)
+        self.worktree = os.path.join(self.e.root, "wt-a")
+        os.makedirs(self.worktree)
+        write(os.path.join(plans, "a-handoffs", ".T1.worktree"), self.worktree + "\n")
+        write(os.path.join(os.path.dirname(plans), "specs", "a-spec.md"), "# Spec\n")
+        write(os.path.join(plans, ".a.pause"), "x\n")
+        self.open_window("a")
+        b = self.add_run("b", [base + "done"], changed=TEN)
+        return a, b
+
+    def test_every_field(self):
+        a, b = self.two_runs()
+        newest, older = self.runs()
+        self.assertEqual(set(newest), RUN_ROW)
+        self.assertEqual(set(older), RUN_ROW)
+        self.assertEqual((newest["key"], older["key"]), ("b", "a"))
+        top = os.path.dirname(os.path.dirname(a))
+        self.assertEqual(older, {
+            "key": "a", "title": "T", "tasks_file": a, "spec": os.path.join(top, "specs", "a-spec.md"),
+            "repos": [top], "worktrees": [self.worktree], "coordinator": {"term": "t5", "window_open": True},
+            "terms": ["t7", "t9"], "live": True, "changed_at": NINE, "finished_at": None, "paused": True,
+            "needs_you": 2})
+        self.assertEqual((newest["spec"], newest["worktrees"], newest["terms"], newest["needs_you"]),
+                         (None, [], [], 0))
+        for row, path in ((older, a), (newest, b)):
+            report = self.hsk("report", path)
+            for k in ("key", "title", "tasks_file", "spec", "coordinator", "live", "changed_at", "finished_at",
+                      "paused"):
+                self.assertEqual(row[k], report["run"][k], k)
+            self.assertEqual(row["needs_you"], len(report["needs_you"]))
+
+    def test_only_runs_with_a_readable_tasks_file_are_listed(self):
+        self.add_run("good", [LINE % "."])
+        self.add_run("nometa", [LINE % "."], changed=NINE, meta=False)
+        os.unlink(self.add_run("gone", [LINE % "."]))
+        write(self.add_run("broken", [LINE % "."]), "- [ ] no id here\n")
+        with open(self.add_run("binary", [LINE % "."]), "wb") as f:
+            f.write(b"\xff\xfe")
+        write(self.state_path("runs", "odd name!", "run.json"), "{}")
+        write(self.state_path("runs", "empty", "run.json"), "[]")
+        self.assertEqual([r["key"] for r in self.runs()], ["good"])
+
+    def test_no_state_folder_is_an_empty_list(self):
+        self.assertEqual(self.runs(), [])
+
+    def test_live(self):
+        self.add_run("window", [LINE % "."])
+        self.open_window("window")
+        self.add_run("running", ["repo . · tier haiku · gate pr · status running"])
+        self.add_run("done", ["repo . · tier haiku · gate pr · status done"])
+        self.open_window("done")
+        self.assertEqual({k: r["live"] for k, r in self.by_key().items()},
+                         {"window": True, "running": True, "done": False})
+
+    def test_runs_changes_nothing_and_starts_no_program(self):
+        self.two_runs()
+        log = os.path.join(self.e.root, "shims.log")
+        shims = os.path.join(self.e.root, "shims")
+        for name in ("hc", "gh", "git"):
+            write(os.path.join(shims, name), '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' % (name, log), 0o755)
+        tops = [os.path.join(self.e.root, x) for x in ("work-a", "work-b")] + [self.e.state]
+        before = ReadOnly.snapshot(self, tops)
+        self.assertEqual(len(self.runs(env={"PATH": shims + os.pathsep + self.e.env["PATH"]})), 2)
+        self.assertEqual(ReadOnly.snapshot(self, tops), before)
+        self.assertFalse(os.path.exists(log))
 
 
 if __name__ == "__main__":

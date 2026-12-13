@@ -1,4 +1,5 @@
-"""hsk report: one run as one versioned JSON object, for a control room that polls it every few seconds.
+"""hsk report and hsk runs: one run, or every known run, as one versioned JSON object, for a control room
+that polls them every few seconds.
 
 Read-only: it writes nothing, runs no git or other program and never touches the network. So it never
 calls tf.obj() or anything else that runs git. Standard library only, Python 3.9+.
@@ -54,21 +55,29 @@ def coordinator(key):
     return {"term": with_term[-1] if with_term else None, "window_open": bool(opened)}
 
 
-def run_info(tf, cfg, events):
+def run_state(tf, events):
+    """The fields of a run that `report` and `runs` share."""
     import driver
 
     key = tf.prefix
-    paused = os.path.exists(driver.pause_path(tf))
     window = coordinator(key)
     finished = finished_at(tf, events)
     active = window["window_open"] or any(t.get("status") in ("running", "waiting") for t in tf.tasks())
     return {"key": key, "title": tf.frontmatter("title"), "tasks_file": tf.path,
-            "spec": tf.doc_path("specs", "-spec.md"), "paused": paused,
-            "pause_why": pause_why(ledger.read_drive(key), paused),
-            "budget": {"cap": driver.run_cap(key, cfg), "spent": driver.run_spend(tf, cfg)},
-            "cost": ledger.run_cost(key, cfg.billing())[0]["dollars"],
+            "spec": tf.doc_path("specs", "-spec.md"), "paused": os.path.exists(driver.pause_path(tf)),
             "coordinator": window, "live": active and finished is None, "changed_at": changed_at(tf, events),
             "finished_at": finished}
+
+
+def run_info(tf, cfg, events):
+    import driver
+
+    key = tf.prefix
+    info = run_state(tf, events)
+    info.update(pause_why=pause_why(ledger.read_drive(key), info["paused"]),
+                budget={"cap": driver.run_cap(key, cfg), "spent": driver.run_spend(tf, cfg)},
+                cost=ledger.run_cost(key, cfg.billing())[0]["dollars"])
+    return info
 
 
 def pr_number(pr):
@@ -82,13 +91,18 @@ def pr_state(tf, t):
     return watch.read_sidecar(tf, t).get("stage")
 
 
-def groups(tf):
-    out, seen = [], set()
+def group_firsts(tf):
+    """{worker: its first task}, in task order."""
+    out = {}
     for t in tf.tasks():
-        worker = t.get("worker")
-        if not worker or worker in seen:
-            continue
-        seen.add(worker)
+        if t.get("worker"):
+            out.setdefault(t.get("worker"), t)
+    return out
+
+
+def groups(tf):
+    out = []
+    for worker, t in group_firsts(tf).items():
         members = tf.group(t)
         holder = next((m for m in reversed(members) if m.get("pr")), None)
         pr = holder.get("pr") if holder else None
@@ -222,3 +236,40 @@ def build(tf, cfg):
     events = read_events(tf.prefix)
     return {"v": VERSION, "run": run_info(tf, cfg, events), "groups": groups(tf), "tasks": task_list(tf, events),
             "needs_you": needs_you(tf, events), "events": events[-EVENTS:][::-1]}
+
+
+def distinct(values):
+    return list(dict.fromkeys(v for v in values if v))
+
+
+def run_row(key):
+    """One run of `hsk runs`, or None when it has no run.json or no readable tasks file."""
+    meta = ledger.read_run_meta(key)
+    if not meta or not isinstance(meta.get("tasks_file"), str) or not os.path.isfile(meta["tasks_file"]):
+        return None
+    tf = tasks.TasksFile(meta["tasks_file"])
+    if tf.errors:
+        return None
+    events = read_events(tf.prefix)
+    row = run_state(tf, events)
+    row.update(repos=meta.get("repos") or [],
+               worktrees=distinct(tasks.worktree_of(tf, t) for t in group_firsts(tf).values()),
+               terms=distinct(t.get("term") for t in tf.tasks()), needs_you=len(needs_you(tf, events)))
+    return row
+
+
+def runs(cfg):
+    """Every known run, the latest changed first. A run that cannot be read is left out."""
+    try:
+        keys = os.listdir(os.path.join(ledger.state_dir(), "runs"))
+    except OSError:
+        keys = []
+    rows = []
+    for key in sorted(keys):
+        try:
+            row = run_row(key)
+        except (OSError, ValueError, tasks.Usage):
+            continue
+        if row:
+            rows.append(row)
+    return {"v": VERSION, "runs": sorted(rows, key=lambda r: r["changed_at"], reverse=True)}
