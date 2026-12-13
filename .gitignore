@@ -6,3 +6,6 @@ plans/
 specs/
 !tests/fixtures/**/plans/
 !tests/fixtures/**/specs/
+# written by `herdr-app check`
+mods/herdr-spec-kit-control-room/gpui-kit.d.ts
+mods/herdr-spec-kit-control-room/jsconfig.json

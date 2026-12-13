@@ -12,7 +12,8 @@ for the default config). It uses the haiku tier's model and the same lean code a
 `strict_mcp = false` keep your MCP servers. `--effort low` fits a coordinator that runs `hsk` and relays
 text, and it has worked well in use: it relays word for word and picks the right `hsk` command.
 `hsk coordinator --effort medium` is there if yours starts misrouting. It keeps slash commands, since you type the
-kit's skills there. A default `claude --model haiku` session carries every tool, plugin and connector,
+kit's skills there. `hsk mod install` adds the control room to Herdr, once; `hsk coordinator` re-points its link
+after a plugin update. A default `claude --model haiku` session carries every tool, plugin and connector,
 about 41–55k tokens per request, against about 13k for this one, and runs at your saved effort for Haiku.
 
 ## Tools and cache per role

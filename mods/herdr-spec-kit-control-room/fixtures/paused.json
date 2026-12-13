@@ -1,0 +1,103 @@
+{
+ "v": 1,
+ "run": {
+  "key": "demo",
+  "title": "Demo run",
+  "tasks_file": "/tmp/example/demo/plans/demo-tasks.md",
+  "spec": "/tmp/example/demo/specs/demo-spec.md",
+  "paused": true,
+  "pause_why": "person",
+  "budget": {
+   "cap": 5.0,
+   "spent": 0.4
+  },
+  "cost": 0.5,
+  "coordinator": {
+   "term": "t1",
+   "window_open": true
+  },
+  "live": true,
+  "changed_at": "2026-01-05T10:25:00Z",
+  "finished_at": null
+ },
+ "groups": [],
+ "tasks": [
+  {
+   "id": "T1",
+   "title": "Example task 1",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "done",
+   "worker": null,
+   "needs": [],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": "2026-01-05T10:01:00Z",
+   "ctx_pct": null,
+   "cost": 0.02,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "pass",
+     "cost": 0.02,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T2",
+   "title": "Example task 2",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": null,
+   "needs": [
+    {
+     "id": "T1",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  }
+ ],
+ "needs_you": [
+  {
+   "kind": "resume",
+   "task": null,
+   "pr": null,
+   "question": null,
+   "since": "2026-01-05T10:24:00Z"
+  }
+ ],
+ "events": [
+  {
+   "time": "2026-01-05T10:24:00Z",
+   "event": "paused"
+  }
+ ]
+}

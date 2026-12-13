@@ -1,0 +1,1179 @@
+{
+ "v": 1,
+ "run": {
+  "key": "demo",
+  "title": "Demo run",
+  "tasks_file": "/tmp/example/demo/plans/demo-tasks.md",
+  "spec": "/tmp/example/demo/specs/demo-spec.md",
+  "paused": false,
+  "pause_why": null,
+  "budget": {
+   "cap": 5.0,
+   "spent": 0.4
+  },
+  "cost": 0.5,
+  "coordinator": {
+   "term": "t1",
+   "window_open": true
+  },
+  "live": true,
+  "changed_at": "2026-01-05T10:25:00Z",
+  "finished_at": null
+ },
+ "groups": [
+  {
+   "worker": "W1",
+   "worktree": "/tmp/example/worktrees/demo-W1",
+   "branch": "demo/T1",
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null
+  },
+  {
+   "worker": "W2",
+   "worktree": "/tmp/example/worktrees/demo-W2",
+   "branch": "demo/T4",
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null
+  },
+  {
+   "worker": "W3",
+   "worktree": "/tmp/example/worktrees/demo-W3",
+   "branch": "demo/T7",
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null
+  },
+  {
+   "worker": "W4",
+   "worktree": "/tmp/example/worktrees/demo-W4",
+   "branch": "demo/T10",
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null
+  },
+  {
+   "worker": "W5",
+   "worktree": "/tmp/example/worktrees/demo-W5",
+   "branch": "demo/T12",
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null
+  },
+  {
+   "worker": "W6",
+   "worktree": "/tmp/example/worktrees/demo-W6",
+   "branch": "demo/T17",
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null
+  },
+  {
+   "worker": "W7",
+   "worktree": "/tmp/example/worktrees/demo-W7",
+   "branch": "demo/T21",
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null
+  },
+  {
+   "worker": "W8",
+   "worktree": "/tmp/example/worktrees/demo-W8",
+   "branch": "demo/T25",
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null
+  }
+ ],
+ "tasks": [
+  {
+   "id": "T1",
+   "title": "Example task 1",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "done",
+   "worker": "W1",
+   "needs": [],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": "merged",
+   "merge": "never",
+   "merged": "2026-01-05T10:12:00Z",
+   "verified": "2026-01-05T10:13:00Z",
+   "term": null,
+   "started": "2026-01-05T10:01:00Z",
+   "ctx_pct": null,
+   "cost": 0.05,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "pass",
+     "cost": 0.05,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T2",
+   "title": "Example task 2",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "done",
+   "worker": "W1",
+   "needs": [],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": "2026-01-05T10:01:00Z",
+   "ctx_pct": null,
+   "cost": 0.02,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "pass",
+     "cost": 0.02,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T3",
+   "title": "Example task 3",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "accepted",
+   "worker": "W1",
+   "needs": [
+    {
+     "id": "T2",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": "2026-01-05T10:01:00Z",
+   "ctx_pct": null,
+   "cost": 0.04,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "pass",
+     "cost": 0.04,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T4",
+   "title": "Example task 4",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "done",
+   "worker": "W2",
+   "needs": [],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": "2026-01-05T10:01:00Z",
+   "ctx_pct": null,
+   "cost": 0.02,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "pass",
+     "cost": 0.02,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T5",
+   "title": "Example task 5",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "done",
+   "worker": "W2",
+   "needs": [
+    {
+     "id": "T4",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": "2026-01-05T10:01:00Z",
+   "ctx_pct": null,
+   "cost": 0.02,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "pass",
+     "cost": 0.02,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T6",
+   "title": "Example task 6",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "done",
+   "worker": null,
+   "needs": [],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": "2026-01-05T10:01:00Z",
+   "ctx_pct": null,
+   "cost": 0.01,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "pass",
+     "cost": 0.01,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T7",
+   "title": "Example task 7",
+   "tier": "sonnet",
+   "effort": "medium",
+   "status": "running",
+   "worker": "W3",
+   "needs": [
+    {
+     "id": "T1",
+     "at": "merged",
+     "met": true
+    },
+    {
+     "id": "T2",
+     "at": null,
+     "met": true
+    },
+    {
+     "id": "T3",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": "t107",
+   "started": "2026-01-05T10:20:00Z",
+   "ctx_pct": 23,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "sonnet",
+     "effort": "medium",
+     "result": "running",
+     "cost": null,
+     "started": "2026-01-05T10:20:00Z",
+     "ended": null,
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T8",
+   "title": "Example task 8",
+   "tier": "sonnet",
+   "effort": "medium",
+   "status": "running",
+   "worker": "W3",
+   "needs": [
+    {
+     "id": "T3",
+     "at": null,
+     "met": true
+    },
+    {
+     "id": "T4",
+     "at": null,
+     "met": true
+    },
+    {
+     "id": "T5",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": "t108",
+   "started": "2026-01-05T10:20:00Z",
+   "ctx_pct": 23,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "sonnet",
+     "effort": "medium",
+     "result": "running",
+     "cost": null,
+     "started": "2026-01-05T10:20:00Z",
+     "ended": null,
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T9",
+   "title": "Example task 9",
+   "tier": "sonnet",
+   "effort": "medium",
+   "status": "running",
+   "worker": "W3",
+   "needs": [
+    {
+     "id": "T4",
+     "at": null,
+     "met": true
+    },
+    {
+     "id": "T5",
+     "at": null,
+     "met": true
+    },
+    {
+     "id": "T6",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": "t109",
+   "started": "2026-01-05T10:20:00Z",
+   "ctx_pct": 23,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "sonnet",
+     "effort": "medium",
+     "result": "running",
+     "cost": null,
+     "started": "2026-01-05T10:20:00Z",
+     "ended": null,
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T10",
+   "title": "Example task 10",
+   "tier": "sonnet",
+   "effort": "medium",
+   "status": "running",
+   "worker": "W4",
+   "needs": [
+    {
+     "id": "T1",
+     "at": "merged",
+     "met": true
+    },
+    {
+     "id": "T5",
+     "at": null,
+     "met": true
+    },
+    {
+     "id": "T6",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": "t110",
+   "started": "2026-01-05T10:20:00Z",
+   "ctx_pct": 23,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "sonnet",
+     "effort": "medium",
+     "result": "running",
+     "cost": null,
+     "started": "2026-01-05T10:20:00Z",
+     "ended": null,
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T11",
+   "title": "Example task 11",
+   "tier": "sonnet",
+   "effort": "medium",
+   "status": "running",
+   "worker": "W4",
+   "needs": [
+    {
+     "id": "T2",
+     "at": null,
+     "met": true
+    },
+    {
+     "id": "T4",
+     "at": null,
+     "met": true
+    },
+    {
+     "id": "T6",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": "t111",
+   "started": "2026-01-05T10:20:00Z",
+   "ctx_pct": 23,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "sonnet",
+     "effort": "medium",
+     "result": "running",
+     "cost": null,
+     "started": "2026-01-05T10:20:00Z",
+     "ended": null,
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T12",
+   "title": "Example task 12",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "waiting",
+   "worker": "W5",
+   "needs": [
+    {
+     "id": "T7",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": "https://github.com/example/repo/pull/87",
+   "pr_number": 87,
+   "pr_state": "checks",
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": "2026-01-05T10:10:00Z",
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": "checks running",
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": null,
+     "cost": null,
+     "started": "2026-01-05T10:10:00Z",
+     "ended": null,
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T13",
+   "title": "Example task 13",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "blocked",
+   "worker": "W5",
+   "needs": [
+    {
+     "id": "T6",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "blocked",
+     "cost": 0.01,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T14",
+   "title": "Example task 14",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "blocked",
+   "worker": null,
+   "needs": [
+    {
+     "id": "T6",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "fail",
+     "cost": 0.02,
+     "started": "2026-01-05T10:01:00Z",
+     "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    }
+   ],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T15",
+   "title": "Example task 15",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": null,
+   "needs": [
+    {
+     "id": "T6",
+     "at": null,
+     "met": true
+    },
+    {
+     "id": "T3",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T16",
+   "title": "Example task 16",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": null,
+   "needs": [
+    {
+     "id": "T1",
+     "at": "verified",
+     "met": true
+    },
+    {
+     "id": "T2",
+     "at": null,
+     "met": true
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T17",
+   "title": "Example task 17",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W6",
+   "needs": [
+    {
+     "id": "T11",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T18",
+   "title": "Example task 18",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W6",
+   "needs": [
+    {
+     "id": "T12",
+     "at": null,
+     "met": false
+    },
+    {
+     "id": "T17",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T19",
+   "title": "Example task 19",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W6",
+   "needs": [
+    {
+     "id": "T13",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T20",
+   "title": "Example task 20",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W6",
+   "needs": [
+    {
+     "id": "T14",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T21",
+   "title": "Example task 21",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W7",
+   "needs": [
+    {
+     "id": "T15",
+     "at": null,
+     "met": false
+    },
+    {
+     "id": "T20",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T22",
+   "title": "Example task 22",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W7",
+   "needs": [
+    {
+     "id": "T16",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T23",
+   "title": "Example task 23",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W7",
+   "needs": [
+    {
+     "id": "T17",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T24",
+   "title": "Example task 24",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W7",
+   "needs": [
+    {
+     "id": "T18",
+     "at": null,
+     "met": false
+    },
+    {
+     "id": "T23",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T25",
+   "title": "Example task 25",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W8",
+   "needs": [
+    {
+     "id": "T19",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T26",
+   "title": "Example task 26",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W8",
+   "needs": [
+    {
+     "id": "T20",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T27",
+   "title": "Example task 27",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W8",
+   "needs": [
+    {
+     "id": "T21",
+     "at": null,
+     "met": false
+    },
+    {
+     "id": "T26",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T28",
+   "title": "Example task 28",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": "W8",
+   "needs": [
+    {
+     "id": "T22",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T29",
+   "title": "Example task 29",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": null,
+   "needs": [
+    {
+     "id": "T23",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  },
+  {
+   "id": "T30",
+   "title": "Example task 30",
+   "tier": "haiku",
+   "effort": "low",
+   "status": "pending",
+   "worker": null,
+   "needs": [
+    {
+     "id": "T24",
+     "at": null,
+     "met": false
+    },
+    {
+     "id": "T29",
+     "at": null,
+     "met": false
+    }
+   ],
+   "pr": null,
+   "pr_number": null,
+   "pr_state": null,
+   "merge": "never",
+   "merged": null,
+   "verified": null,
+   "term": null,
+   "started": null,
+   "ctx_pct": null,
+   "cost": null,
+   "waiting_on": null,
+   "triage": null,
+   "attempts": [],
+   "last_handoff_line": null
+  }
+ ],
+ "needs_you": [
+  {
+   "kind": "answer",
+   "task": "T13",
+   "pr": null,
+   "question": "Which region?",
+   "since": "2026-01-05T10:21:00Z"
+  },
+  {
+   "kind": "answer",
+   "task": "T14",
+   "pr": null,
+   "question": null,
+   "since": "2026-01-05T10:22:00Z"
+  }
+ ],
+ "events": []
+}

@@ -18,6 +18,8 @@ As a Claude Code plugin:
 /plugin install herdr-spec-kit --marketplace craicoverflow/herdr-spec-kit
 ```
 
+Then run `python3 <plugin>/skills/run/scripts/hsk.py mod install` to add the control room to Herdr.
+
 The skills are namespaced by the plugin: `/herdr-spec-kit:interview`, `:spec`, `:review`, `:plan`,
 `:run`, `:build`, `:idea-refine` and `:config`. They refer to each other by short name (`plan`); Claude resolves them. The runner needs Herdr Core
 (`hc`) and `python3` (3.9+) on your PATH (`herdr-app` too for the tabs of `spec` and `plan`, unless `[layout] agent_tabs`

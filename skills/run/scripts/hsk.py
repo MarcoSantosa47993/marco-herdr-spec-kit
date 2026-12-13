@@ -10,6 +10,7 @@ the only reader and writer of the tasks file; hsk imports it. Standard library o
     hsk cost --session [<id>] [--text]              what one coordinator session drove, across runs
     hsk link <short-name> <prefix>                  tie a draft's short name to its spec prefix
     hsk coordinator [--effort <level>]              the shell line that starts the person's lean coordinator
+    hsk mod install                                 link the control-room mod into the Herdr app
     hsk watch <tasks-file> [--once]                 poll waiting PRs (no tokens) until an event needs the coordinator
     hsk pr-rule <tasks-file> T<n>                   run the pr.md rule once, in a fresh agent, on a green PR
     hsk fix <tasks-file> T<n> [--yes]               one fix round on a PR whose checks or pr.md turn failed
@@ -53,6 +54,7 @@ import driver  # noqa: E402
 KIT = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
 HSK = os.path.abspath(__file__)
 TASKS_PY = os.path.join(HERE, "tasks.py")
+MOD = "herdr-spec-kit-control-room"
 REVIEW_ROLES = ("spec-review", "plan-review", "code-review")
 
 
@@ -235,7 +237,63 @@ def coordinator_argv(cfg, effort="low"):
     return argv[1:] if argv[0] == "env" else argv
 
 
+# ---------------------------------------------------------------- mod
+
+def mod_paths():
+    """(Herdr's home, the control room's link in it, the folder of this kit it should point at)."""
+    home = os.path.expanduser("~/.config/herdr-app")
+    return home, os.path.join(home, "mods", MOD), os.path.join(KIT, "mods", MOD)
+
+
+def install_mod():
+    """Link the control room into Herdr and tell it where python3 and hsk.py are; True when
+    either changed. A real file or folder at the link path is the person's: refused, untouched."""
+    home, link, target = mod_paths()
+    linked = os.path.islink(link)
+    if not linked and os.path.lexists(link):
+        raise Fail("%s is not a symlink; move it away, then run hsk mod install again" % link)
+    changed = not linked or os.readlink(link) != target
+    if changed:
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        if linked:
+            os.remove(link)
+        os.symlink(target, link)
+    kit_json = os.path.join(home, "data", MOD, "kit.json")
+    text = json.dumps({"python": sys.executable, "hsk": HSK}, separators=(",", ":"))
+    try:
+        with open(kit_json, encoding="utf-8") as f:
+            old = f.read()
+    except (OSError, ValueError):
+        old = None
+    if old != text:
+        write_text(kit_json, text)
+        changed = True
+    return changed
+
+
+def cmd_mod_install(a, cfg):
+    _, link, target = mod_paths()
+    try:
+        changed = install_mod()
+    except OSError as e:
+        raise Fail("cannot install the mod: %s" % e)
+    out({"ok": True, "changed": changed, "link": link, "target": target})
+    return 0
+
+
+def repoint_mod():
+    """Point an existing control-room link at this kit (an update moves the plugin's folder).
+    Silent, never creates a missing link, and never fails its caller."""
+    _, link, target = mod_paths()
+    try:
+        if os.path.islink(link) and os.readlink(link) != target:
+            install_mod()
+    except OSError:
+        pass
+
+
 def cmd_coordinator(a, cfg):
+    repoint_mod()
     print(" ".join(shlex.quote(x) for x in coordinator_argv(cfg, a.effort)))
     return 0
 
@@ -1773,6 +1831,11 @@ def parser():
     s.add_argument("short")
     s.add_argument("prefix")
     s.set_defaults(fn=cmd_link)
+
+    md = sub.add_parser("mod", help="the control room, a Herdr app mod shipped with the kit")
+    msub = md.add_subparsers(dest="mod_cmd")
+    s = msub.add_parser("install", help="link it into ~/.config/herdr-app/mods and record where hsk is")
+    s.set_defaults(fn=cmd_mod_install)
 
     # Phase agents, coordinator side.
     ag = sub.add_parser("agent", help="start, wait on, reply to and end the spec agent, planner or idea agent")
