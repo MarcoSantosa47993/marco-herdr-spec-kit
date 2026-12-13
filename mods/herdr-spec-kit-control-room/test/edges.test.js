@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { edgePath, segmentRect, dashPhase, DASH, PILL } from "../edges.js";
+import { edgePath, dashPhase, DASH, PILL } from "../edges.js";
 import { BOX, GAP } from "../layout.js";
 
 const box = (column, y) => ({ x: column * (BOX.w + GAP.x), y, w: BOX.w, h: BOX.h });
@@ -35,12 +35,4 @@ test("the dash phase grows with time, so dashes flow toward the dependent", () =
   assert.equal(dashPhase(100, 20), 2);
   assert.equal(dashPhase(1000, 20), 20 % period);
   assert.ok(dashPhase(123456789, 20) < period);
-});
-
-test("a segment's strip covers its line at any zoom and pan", () => {
-  const view = { x: 10, y: 20, zoom: 2 };
-  assert.deepEqual(segmentRect({ x1: 0, y1: 50, x2: 100, y2: 50 }, view, 4),
-    { x: 8, y: 118, w: 204, h: 4, vertical: false });
-  assert.deepEqual(segmentRect({ x1: 30, y1: 90, x2: 30, y2: 40 }, view, 4),
-    { x: 68, y: 98, w: 4, h: 104, vertical: true });
 });

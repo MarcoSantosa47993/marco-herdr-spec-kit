@@ -27,20 +27,6 @@ export function edgePath(from, to) {
   return { points, segments, length, pill };
 }
 
-/** The screen rectangle of one straight segment drawn `thickness` wide in a view {x, y, zoom}: a
- *  strip that the view draws its line in (and can clip moving dashes to). */
-export function segmentRect({ x1, y1, x2, y2 }, view, thickness) {
-  const left = view.x + Math.min(x1, x2) * view.zoom - thickness / 2;
-  const top = view.y + Math.min(y1, y2) * view.zoom - thickness / 2;
-  return {
-    x: left,
-    y: top,
-    w: Math.abs(x2 - x1) * view.zoom + thickness,
-    h: Math.abs(y2 - y1) * view.zoom + thickness,
-    vertical: x1 === x2,
-  };
-}
-
 /** At time `t` (ms), how far along the path the first dash starts, at `speed` px/s. It grows with
  *  time, so dashes flow toward the dependent. A segment's own offset is (phase - start) mod period. */
 export function dashPhase(t, speed = 20) {

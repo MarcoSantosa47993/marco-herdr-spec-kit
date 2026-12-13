@@ -10,28 +10,32 @@ import {
   exec, readTextFile, home, window as appWindow, checking, theme, settings, fonts, panes, focused,
   props,
 } from "herdr";
-import { MOD, graph, diff, pickRun, tabShown } from "./model.js";
+import {
+  MOD, graph, diff, pickRun, tabShown, hold, heldFlags, recount, costsAt, crossfade, FLAG_MS,
+} from "./model.js";
 import { layout, BOX, fit, zoomAt } from "./layout.js";
-import { edgePath, segmentRect, DASH, PILL } from "./edges.js";
+import { edgePath, strokePoints, dashPhase, DASH, PILL } from "./edges.js";
 
 const EVERY = 2000;
-const NO_FLAGS = { changed: [], unlocked: [], lit: [] };
+const FRAME = 33; // moving dashes and counts, about 30 fps
+const EASE = 300; // a box's change of colour
+const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 // The graph in site/index.html. Boxes are dark cards in any theme.
 const SITE = {
   box: "#070a11", panel: "#0f1624", line: "#25344f", edge: "#374d73", fg: "#f4f7fb", dim: "#94a7c2",
   teal: "#2dd4bf", sky: "#7dd3fc", group: "#fbbf240a",
 };
-// A box's [border, fill] by model colour: the site's status tints, already blended onto SITE.box.
+// A box's [border, fill, border width]: the site's status tints, already blended onto SITE.box.
 const STATUS = {
-  teal: [SITE.teal, "#0a1c21"],
-  cyan: [SITE.sky, "#121c26"],
-  dim: [SITE.dim, "#11151d"],
-  amber: ["#fbbf24", "#1f1c13"],
-  red: ["#fb7185", "#22151e"],
-  slate: [SITE.edge, SITE.box],
+  teal: [SITE.teal, "#0a1c21", 1.6],
+  verified: [SITE.teal, "#0d282b", 2.2],
+  cyan: [SITE.sky, "#121c26", 1.6],
+  dim: [SITE.dim, "#11151d", 1.6],
+  amber: ["#fbbf24", "#1f1c13", 1.6],
+  red: ["#fb7185", "#22151e", 1.6],
+  slate: [SITE.edge, SITE.box, 1.6],
 };
-const VERIFIED_FILL = "#0d282b";
 
 // Herdr's zoom: event positions and sizes are window px, styles are px before the zoom.
 const unzoom = (p) => {
@@ -44,12 +48,44 @@ const block = (x, y, w, h) => div().absolute().left(x).top(y).w(w).h(h);
 const line = (text, size, color, z) => div().w_full().truncate().text_size(size * z)
   .line_height(`${size * 1.4 * z}px`).text_color(color).child(text);
 
+// One stroke through `points`, painted over the whole canvas.
+function stroke(points, color, zoom, dashed) {
+  let path = PathBuilder.stroke(Math.max(1, 2 * zoom));
+  if (dashed) path = path.dash_array([DASH.on * zoom, DASH.off * zoom]);
+  points.forEach((p, i) => { path = i ? path.line_to(p.x, p.y) : path.move_to(p.x, p.y); });
+  return window.paint_path(path.build(), color).absolute().left(0).top(0).size_full();
+}
+
+// The moving edges, a view of their own so a frame of dashes rebuilds nothing else. GPUI's `loop`
+// swings there and back, so it cannot make dashes flow one way: the parent redraws this instead.
+class Flow extends View {
+  init() {
+    this.scene = { view: null, edges: [] };
+  }
+
+  update(scene) {
+    this.scene = scene;
+  }
+
+  render() {
+    const { view, edges } = this.scene;
+    const phase = dashPhase(Date.now());
+    return div().absolute().left(0).top(0).size_full().children(edges.map((edge) =>
+      stroke(strokePoints(edge, view, phase), edge.color, view.zoom, true)));
+  }
+}
+
 export default class ControlRoom extends View {
   init(_props, cx) {
     // A tab's props come from props(), not from init's argument.
     const given = props() ?? {};
+    this.forget();
     this.report = null;
-    this.flags = NO_FLAGS;
+    this.scene = null; // what render draws, built by refresh()
+    this.flowing = 0; // edges with moving dashes
+    this.counting = false; // a cost is counting up
+    this.ticking = false; // a running timer shows
+    this.moving = null; // the frame timer
     this.message = null;
     this.manual = null; // the view after a pan or zoom; null follows fit
     this.size = null;
@@ -58,13 +94,15 @@ export default class ControlRoom extends View {
     this.tasksFile = given.tasks_file ?? null;
     this.picked = null;
     this.reading = false;
+    this.flow = cx.new(Flow);
     if (checking()) return;
+    const tab = focused()?.tab;
+    this.tab = panes().some((p) => p.mod === MOD && p.tab === tab) ? tab : null;
+    cx.timer.every(1000, (cx) => this.tick(cx));
     if (given.fixture) {
       cx.spawn((cx) => this.play(given.fixture, given.fixture_prev, cx));
       return;
     }
-    const tab = focused()?.tab;
-    this.tab = panes().some((p) => p.mod === MOD && p.tab === tab) ? tab : null;
     cx.timer.every(EVERY, (cx) => this.poll(cx));
     this.poll(cx);
   }
@@ -85,7 +123,7 @@ export default class ControlRoom extends View {
         this.message = String(e?.message ?? e);
       }
       this.reading = false;
-      cx.notify();
+      this.refresh(cx);
     });
   }
 
@@ -126,22 +164,92 @@ export default class ControlRoom extends View {
     try {
       if (prev) {
         this.show(await load(prev));
-        cx.notify();
+        this.refresh(cx);
         await cx.sleep(600);
       }
       this.show(await load(fixture));
     } catch (e) {
       this.message = String(e?.message ?? e);
     }
-    cx.notify();
+    this.refresh(cx);
+  }
+
+  forget() {
+    this.held = undefined; // unlocked! and lit edges, until when
+    this.counts = {}; // cost count-ups
+    this.tints = {}; // each box's two colour layers
+    this.expire = false; // flags were just held: redraw when they end
   }
 
   show(report) {
-    const same = this.report?.run?.key === report.run?.key;
-    this.flags = same ? diff(this.report, report) : NO_FLAGS;
-    if (!same) this.manual = null;
+    if (this.report?.run?.key !== report.run?.key) {
+      this.manual = null;
+      this.forget();
+    } else {
+      const now = Date.now();
+      const flags = diff(this.report, report);
+      this.held = hold(this.held, flags, now);
+      this.counts = recount(this.counts, this.report, report, now);
+      this.expire = flags.unlocked.length + flags.lit.length > 0;
+    }
     this.report = report;
     this.message = null;
+  }
+
+  // ---- motion
+
+  // Rebuilds what is drawn, after a report, a pan or zoom, or the passing of time.
+  refresh(cx) {
+    const now = Date.now();
+    const costs = costsAt(this.counts, now);
+    const g = this.report ? graph(this.report, { now, costs, ...heldFlags(this.held, now) }) : null;
+    const placed = g?.nodes.length ? layout(g) : null;
+    this.bounds = placed?.bounds ?? null;
+    const paths = placed ? g.edges.map((edge) =>
+      [edge, edgePath(placed.boxes[edge.from], placed.boxes[edge.to])]) : [];
+    for (const node of placed ? g.nodes : []) {
+      const verified = node.color === "teal" && node.task.merged && node.task.verified;
+      this.tints[node.id] = crossfade(this.tints[node.id], verified ? "verified" : node.color);
+    }
+    this.scene = { g, placed, paths };
+
+    const view = this.view();
+    const moving = view ? paths.filter(([edge]) => edge.animated) : [];
+    this.flow.set_props({
+      view,
+      edges: moving.map(([, { points, length }]) => ({ points, length, color: SITE.teal })),
+    });
+    this.flowing = moving.length;
+    this.counting = Object.keys(costs).length > 0;
+    this.ticking = Boolean(placed) && g.nodes.some((n) => n.task.status === "running");
+    if (this.expire) {
+      this.expire = false;
+      cx.timer.after(FLAG_MS, (cx) => this.refresh(cx));
+    }
+    this.animate(cx);
+    cx.notify();
+  }
+
+  // Each second: the running timers, and dashes that stopped while the tab was hidden.
+  tick(cx) {
+    if (!this.onScreen()) return;
+    if (this.ticking) this.refresh(cx);
+    else this.animate(cx);
+  }
+
+  animate(cx) {
+    if (this.moving || !(this.flowing || this.counting) || !this.onScreen()) return;
+    this.moving = cx.timer.every(FRAME, (cx) => this.step(cx));
+  }
+
+  // A count changes box text, so it rebuilds everything; dashes alone only their own view.
+  step(cx) {
+    if (this.onScreen()) {
+      if (this.counting) return this.refresh(cx);
+      if (this.flowing) return cx.notify(this.flow);
+    }
+    this.moving.cancel();
+    this.moving = null;
   }
 
   // ---- pan, zoom, fit
@@ -155,7 +263,7 @@ export default class ControlRoom extends View {
     const view = this.view();
     if (!view) return;
     this.manual = change(view);
-    cx.notify();
+    this.refresh(cx);
   }
 
   // The point of a pointer event in the canvas's own px, else its middle.
@@ -183,7 +291,7 @@ export default class ControlRoom extends View {
     const at = unzoom(e.position);
     const { from, view } = this.drag;
     this.manual = { ...view, x: view.x + at.x - from.x, y: view.y + at.y - from.y };
-    cx.notify();
+    this.refresh(cx);
   }
 
   // ---- drawing: every length is a world length times the zoom, as a mod has no transform.
@@ -196,21 +304,10 @@ export default class ControlRoom extends View {
         .child(line(group.label, 10.5, theme().muted, z)));
   }
 
-  // Each straight segment is its own strip, so dashes can later move inside it.
+  // An edge that is not moving.
   edge(edge, path, view) {
-    const z = view.zoom;
-    const color = edge.lit ? SITE.teal : edge.dashed && edge.met ? SITE.sky : SITE.edge;
-    const width = Math.max(1, 2 * z);
-    return path.segments.map((segment) => {
-      const r = segmentRect(segment, view, width);
-      const strip = block(r.x, r.y, r.w, r.h);
-      if (!edge.dashed) return strip.bg(color);
-      const [to_x, to_y] = r.vertical ? [width / 2, r.h] : [r.w, width / 2];
-      const dashes = PathBuilder.stroke(width).dash_array([DASH.on * z, DASH.off * z])
-        .move_to(r.vertical ? width / 2 : 0, r.vertical ? 0 : width / 2).line_to(to_x, to_y).build();
-      return strip.overflow_hidden()
-        .child(window.paint_path(dashes, color).absolute().left(0).top(0).size_full());
-    });
+    const color = edge.dashed && edge.met ? SITE.sky : SITE.edge;
+    return stroke(strokePoints(path, view), color, view.zoom, edge.dashed);
   }
 
   pill(edge, path, view) {
@@ -227,25 +324,28 @@ export default class ControlRoom extends View {
     const dark = settings().dark !== false;
     const fg = dark ? t.foreground : SITE.fg;
     const dim = dark ? t.muted : SITE.dim;
-    const verified = node.color === "teal" && node.task.merged && node.task.verified;
-    const [border, fill] = STATUS[node.color];
-    return block(view.x + at.x * z, view.y + at.y * z, BOX.w * z, BOX.h * z)
-      .rounded(10 * z).border((verified ? 2.2 : 1.6) * z).border_color(border).bg(verified ? VERIFIED_FILL : fill)
-      .child(v_flex().size_full().justify_center().px(12 * z)
+    const id = `${this.report.run?.key}-${node.id}`;
+    const tint = this.tints[node.id];
+    const whole = () => block(0, 0, BOX.w * z, BOX.h * z).rounded(10 * z);
+    const [border, fill, width] = STATUS[tint.base];
+    const [overBorder, overFill, overWidth] = STATUS[tint.over];
+    const inset = overWidth * z;
+    const fading = (el, part) =>
+      el.id(`${id}-${part}`).opacity(tint.top ? 1 : 0).transition("opacity", EASE);
+    return block(view.x + at.x * z, view.y + at.y * z, BOX.w * z, BOX.h * z).id(id)
+      .child(whole().border(width * z).border_color(border).bg(fill))
+      // The new fill stops inside its border: GPUI paints a faded fill under the border too, which
+      // darkens it half-way.
+      .child(fading(block(inset, inset, BOX.w * z - 2 * inset, BOX.h * z - 2 * inset)
+        .rounded(10 * z - inset).bg(overFill), "fill"))
+      .child(fading(whole().border(inset).border_color(overBorder), "border"))
+      .child(v_flex().relative().size_full().justify_center().px(12 * z)
         .child(line(node.heading, 12.5, fg, z).font_weight(600))
         .child(line(node.status, 11, dim, z))
-        .when(node.cost, (el) => el.child(line(node.cost, 11, dim, z))));
-  }
-
-  // Edges first, so a box hides any edge that passes behind it.
-  drawing(g, placed, view) {
-    const paths = g.edges.map((edge) => [edge, edgePath(placed.boxes[edge.from], placed.boxes[edge.to])]);
-    return [
-      ...placed.groups.map((group) => this.frame(group, view)),
-      ...paths.flatMap(([edge, path]) => this.edge(edge, path, view)),
-      ...g.nodes.map((node) => this.box(node, placed.boxes[node.id], view)),
-      ...paths.filter(([edge]) => edge.dashed).map(([edge, path]) => this.pill(edge, path, view)),
-    ];
+        .when(node.cost, (el) => el.child(line(node.cost, 11, dim, z))))
+      .when(node.task.status === "running", (el) => el.child(div().absolute()
+        .top(8 * z).right(10 * z).text_size(12 * z).line_height(`${16 * z}px`)
+        .text_color(SITE.sky).frames(SPIN, 90)));
   }
 
   notice(g) {
@@ -256,9 +356,7 @@ export default class ControlRoom extends View {
 
   render() {
     const t = theme();
-    const g = this.report ? graph(this.report, this.flags) : null;
-    const placed = g?.nodes.length ? layout(g) : null;
-    this.bounds = placed?.bounds ?? null;
+    const { g = null, placed = null, paths = [] } = this.scene ?? {};
     const view = this.view();
     const notice = this.notice(g);
     return div().id("canvas").relative().size_full().overflow_hidden().bg(t.background)
@@ -266,7 +364,7 @@ export default class ControlRoom extends View {
       .on_size_change((size, cx) => {
         const s = unzoom({ x: size.width, y: size.height });
         this.size = { width: s.x, height: s.y };
-        cx.notify();
+        this.refresh(cx);
       })
       .on_mouse_down("left", (e) => {
         const from = unzoom(e.position);
@@ -277,7 +375,15 @@ export default class ControlRoom extends View {
       .on_window_mouse_up("left", () => { this.drag = null; })
       .on_scroll_wheel((e, cx) => this.wheel(e, cx))
       .on_pinch((e, cx) => this.move((view) => zoomAt(view, this.local(e), 1 + e.delta), cx))
-      .when(placed && view, (el) => el.children(this.drawing(g, placed, view)))
+      // Edges first, so a box hides any edge that passes behind it.
+      .when(placed && view, (el) => el
+        .children(placed.groups.map((group) => this.frame(group, view)))
+        .children(paths.filter(([edge]) => !edge.animated)
+          .map(([edge, path]) => this.edge(edge, path, view)))
+        .child(div().absolute().left(0).top(0).size_full().child(this.flow))
+        .children(g.nodes.map((node) => this.box(node, placed.boxes[node.id], view)))
+        .children(paths.filter(([edge]) => edge.dashed)
+          .map(([edge, path]) => this.pill(edge, path, view))))
       // Over the graph when there is one (a failed read keeps the last drawing), else in the middle.
       .when(notice, (el) => el.child(div().absolute().left(12).bottom(12).right(12)
         .when(!placed, (x) => x.top(12).flex().items_center().justify_center())
@@ -286,6 +392,6 @@ export default class ControlRoom extends View {
         .rounded(6).bg(t.surface).border(1).border_color(t.border).cursor_pointer()
         .text_size(12).text_color(t.foreground).child("Fit")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { this.manual = null; cx.notify(); })));
+        .on_click((_e, cx) => { this.manual = null; this.refresh(cx); })));
   }
 }
