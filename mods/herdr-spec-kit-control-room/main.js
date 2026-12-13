@@ -8,6 +8,7 @@ import { View, div, PathBuilder } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import {
   exec, readTextFile, home, window as appWindow, checking, theme, settings, fonts, panes, focused,
+  props,
 } from "herdr";
 import { MOD, graph, diff, pickRun, tabShown } from "./model.js";
 import { layout, BOX, fit, zoomAt } from "./layout.js";
@@ -44,7 +45,9 @@ const line = (text, size, color, z) => div().w_full().truncate().text_size(size 
   .line_height(`${size * 1.4 * z}px`).text_color(color).child(text);
 
 export default class ControlRoom extends View {
-  init(props, cx) {
+  init(_props, cx) {
+    // A tab's props come from props(), not from init's argument.
+    const given = props() ?? {};
     this.report = null;
     this.flags = NO_FLAGS;
     this.message = null;
@@ -52,12 +55,12 @@ export default class ControlRoom extends View {
     this.size = null;
     this.drag = null;
     this.font = fonts().includes("IBM Plex Mono") ? "IBM Plex Mono" : settings().font_family;
-    this.tasksFile = props?.tasks_file ?? null;
+    this.tasksFile = given.tasks_file ?? null;
     this.picked = null;
     this.reading = false;
     if (checking()) return;
-    if (props?.fixture) {
-      cx.spawn((cx) => this.play(props.fixture, props.fixture_prev, cx));
+    if (given.fixture) {
+      cx.spawn((cx) => this.play(given.fixture, given.fixture_prev, cx));
       return;
     }
     const tab = focused()?.tab;
