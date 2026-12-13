@@ -19,8 +19,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "skills", "run", "scripts
 import ledger  # noqa: E402
 import tasks  # noqa: E402
 import test_hsk_run  # noqa: E402  (the module, so its tests are not collected again here)
-from test_hsk import COORD, entry, write  # noqa: E402
+from test_hsk import COORD, HSK, Env, entry, write  # noqa: E402
 
+MOD = "herdr-spec-kit-control-room"
 LINE = "repo %s · tier haiku · effort low · gate cmd:true · status pending"
 
 
@@ -137,6 +138,90 @@ TASK_KEYS = {"id", "title", "tier", "effort", "status", "worker", "needs", "pr",
              "last_handoff_line"}
 ATTEMPT_KEYS = {"tier", "effort", "result", "cost", "started", "ended", "triage"}
 SESSION = "99999999-2222-3333-4444-555555555555"
+
+
+class ModInstall(unittest.TestCase):
+    """hsk mod install, and hsk coordinator's re-point, in a temp HOME."""
+
+    def setUp(self):
+        self.e = Env(self)
+        self.e.env["HOME"] = self.e.root
+        home = os.path.join(self.e.root, ".config", "herdr-app")
+        self.mods = os.path.join(home, "mods")
+        self.link = os.path.join(self.mods, MOD)
+        self.kit_json = os.path.join(home, "data", MOD, "kit.json")
+        self.target = os.path.join(os.path.dirname(HERE), "mods", MOD)
+
+    def install(self):
+        code, data, err = self.e.hsk("mod", "install")
+        self.assertEqual(code, 0, err)
+        return data
+
+    def stale_link(self):
+        old = os.path.join(self.e.root, "old-kit")
+        os.makedirs(old)
+        os.makedirs(self.mods)
+        os.symlink(old, self.link)
+
+    def coordinator(self):
+        code, data, err = self.e.hsk("coordinator")
+        self.assertEqual((code, err), (0, ""))
+        return data
+
+    def assert_installed(self):
+        self.assertEqual(os.readlink(self.link), self.target)
+        with open(self.kit_json) as f:
+            self.assertEqual(json.load(f), {"python": sys.executable, "hsk": HSK})
+        self.assertEqual(os.listdir(self.mods), [MOD])
+
+    def test_install_creates_the_link_and_kit_json(self):
+        self.assertEqual(self.install(), {"ok": True, "changed": True, "link": self.link, "target": self.target})
+        self.assert_installed()
+        self.assertTrue(os.path.isfile(os.path.join(self.link, "main.js")))
+
+    def test_a_second_install_changes_nothing(self):
+        self.install()
+        os.utime(self.kit_json, (1, 1))
+        self.assertIs(self.install()["changed"], False)
+        self.assertEqual(os.stat(self.kit_json).st_mtime, 1)
+
+    def test_a_different_kit_json_is_rewritten(self):
+        self.install()
+        write(self.kit_json, "{}")
+        self.assertIs(self.install()["changed"], True)
+        self.assert_installed()
+
+    def test_install_re_points_a_link_to_another_folder(self):
+        self.stale_link()
+        self.assertIs(self.install()["changed"], True)
+        self.assert_installed()
+
+    def test_coordinator_re_points_and_prints_only_its_line(self):
+        line = self.coordinator()
+        self.stale_link()
+        self.assertEqual(self.coordinator(), line)
+        self.assert_installed()
+
+    def test_coordinator_creates_no_missing_link(self):
+        self.coordinator()
+        self.assertFalse(os.path.exists(os.path.join(self.e.root, ".config")))
+
+    def test_a_real_folder_is_refused_and_nothing_changes(self):
+        mine = os.path.join(self.link, "main.js")
+        write(mine, "mine")
+        write(self.kit_json, "old")
+        code, data, err = self.e.hsk("mod", "install")
+        self.assertEqual((code, data), (1, None))
+        self.assertIn(self.link, err)
+        self.coordinator()
+        self.assertFalse(os.path.islink(self.link))
+        with open(mine) as f, open(self.kit_json) as k:
+            self.assertEqual((f.read(), k.read()), ("mine", "old"))
+
+    def test_coordinator_survives_an_unwritable_kit_json(self):
+        self.stale_link()
+        os.makedirs(self.kit_json)
+        self.assertIn("claude", self.coordinator())
 
 
 class ReportCase(unittest.TestCase):

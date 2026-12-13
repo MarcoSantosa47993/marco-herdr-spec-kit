@@ -385,7 +385,8 @@ class ToolsAndCache(unittest.TestCase):
 
     def coordinator(self, *extra, code=0):
         p = subprocess.run([sys.executable, HSK, "coordinator"] + list(extra), capture_output=True, text=True,
-                           env=self.e.env)
+                           # A temp HOME: coordinator re-points the control room's link under it.
+                           env=dict(self.e.env, HOME=self.e.root))
         self.assertEqual(p.returncode, code, p.stderr)
         return p.stdout.strip() if code == 0 else p.stderr
 
