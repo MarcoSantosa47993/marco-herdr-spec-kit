@@ -261,9 +261,11 @@ function described(item, report) {
   return report.run.pause_why === "budget" ? "The budget cap paused the run" : "The run is paused";
 }
 
-// One row per terminal Herdr calls blocked, unless the report already lists its task.
-function dialogs(report, agents) {
-  const blocked = new Map(agents.filter((a) => a.status === "blocked").map((a) => [a.address, a]));
+// One row per terminal Herdr calls blocked, unless the report already lists its task. Read from
+// terminals(), not agents(): workers are sub-agents with no pane, which agents() leaves out.
+function dialogs(report, terminals) {
+  const blocked = new Map(terminals.filter((t) => t.status === "blocked" && t.state !== "finished")
+    .map((t) => [t.address, t]));
   const listed = new Set(report.needs_you.map((item) => item.task));
   const holder = new Map(); // a worker's tasks share its terminal: the running one, else the last
   for (const task of report.tasks) {
@@ -271,19 +273,19 @@ function dialogs(report, agents) {
     holder.set(task.term, task);
   }
   return [...holder.values()].filter((task) => !listed.has(task.id)).map((task) =>
-    ({ kind: "show", task: task.id, term: task.term, since: blocked.get(task.term).since }));
+    ({ kind: "show", task: task.id, term: task.term, since: blocked.get(task.term).status_ms }));
 }
 
 const millis = (since) => (typeof since === "string" ? Date.parse(since) : since ?? Infinity);
 
 /** {live, rows}: whether the coordinator can be told anything, and the bar's rows, oldest first.
- *  `agents` and `terminals` are Herdr's; `sent` is {rowKey: {pending} | {at} | {error}}. */
-export function needsRows(report, { agents, terminals, sent = {}, file }) {
+ *  `terminals` are Herdr's; `sent` is {rowKey: {pending} | {at} | {error}}. */
+export function needsRows(report, { terminals, sent = {}, file }) {
   if (report?.v !== 1) return { live: false, rows: [] };
   const { term, window_open } = report.run.coordinator ?? {};
   const live = window_open === true && terminals.some((t) => t.address === term);
   const tasks = new Map(report.tasks.map((t) => [t.id, t]));
-  const rows = [...report.needs_you, ...dialogs(report, agents)]
+  const rows = [...report.needs_you, ...dialogs(report, terminals)]
     .sort((a, b) => millis(a.since) - millis(b.since))
     .map((found) => {
       const item = { ...found, pr_number: tasks.get(found.task)?.pr_number ?? null };

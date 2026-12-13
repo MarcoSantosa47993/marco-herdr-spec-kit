@@ -17,8 +17,11 @@ const report = (more = {}) => ({
   ...more,
 });
 const TERMINALS = [{ address: "t1" }, { address: "t2" }];
-const rows = (r, { agents = [], terminals = TERMINALS, sent } = {}) =>
-  needsRows(r, { agents, terminals, sent, file: FILE });
+const rows = (r, { terminals = TERMINALS, sent } = {}) =>
+  needsRows(r, { terminals, sent, file: FILE });
+// Herdr's terminals() with t2 reporting `status`, since minute `since`.
+const reporting = (status, since = null, address = "t2") => [{ address: "t1" },
+  { address, state: "live", status, status_ms: since == null ? null : Date.parse(at(since)) }];
 
 test("each button's sentence, character for character", () => {
   assert.equal(sentence({ kind: "merge", task: "T3", pr_number: 87 }), "Merge T3's PR #87.");
@@ -58,19 +61,21 @@ test("rows are oldest first, with the task's PR number", () => {
 });
 
 test("a blocked agent the report does not list adds a Show agent row, by age", () => {
+  // A worker is a sub-agent with no pane: it is in terminals(), and never in agents().
   const r = report({ needs_you: [need("merge", "T1", at(10)), need("fix", "T3", at(30))] });
-  const agents = [{ address: "t2", status: "blocked", since: Date.parse(at(20)) }];
-  const { rows: out } = rows(r, { agents });
+  const { rows: out } = rows(r, { terminals: reporting("blocked", 20) });
   assert.deepEqual(out.map((x) => x.kind), ["merge", "show", "fix"]);
   assert.deepEqual([out[1].task, out[1].term, out[1].button], ["T2", "t2", "Show agent"]);
 });
 
 test("no Show agent row for a listed task, another status, or an unknown terminal", () => {
   const listed = report({ needs_you: [need("answer", "T2", at(10))] });
-  const blocked = [{ address: "t2", status: "blocked", since: null }];
-  assert.deepEqual(rows(listed, { agents: blocked }).rows.map((x) => x.kind), ["answer"]);
-  assert.deepEqual(rows(report(), { agents: [{ address: "t2", status: "working" }] }).rows, []);
-  assert.deepEqual(rows(report(), { agents: [{ address: "t9", status: "blocked" }] }).rows, []);
+  const blocked = reporting("blocked");
+  assert.deepEqual(rows(listed, { terminals: blocked }).rows.map((x) => x.kind), ["answer"]);
+  assert.deepEqual(rows(report(), { terminals: reporting("working") }).rows, []);
+  assert.deepEqual(rows(report(), { terminals: reporting("blocked", null, "t9") }).rows, []);
+  const ended = [{ address: "t2", state: "finished", status: "blocked" }];
+  assert.deepEqual(rows(report(), { terminals: ended }).rows, []);
 });
 
 test("tasks sharing a terminal make one Show agent row, for the running one", () => {
@@ -78,8 +83,7 @@ test("tasks sharing a terminal make one Show agent row, for the running one", ()
     tasks: [task("T1", { term: "t2", status: "done" }), task("T2", { term: "t2" })],
     needs_you: [need("merge", "T1", at(10))],
   });
-  const agents = [{ address: "t2", status: "blocked", since: null }];
-  assert.deepEqual(rows(r, { agents }).rows.map((x) => [x.kind, x.task]),
+  assert.deepEqual(rows(r, { terminals: reporting("blocked") }).rows.map((x) => [x.kind, x.task]),
     [["merge", "T1"], ["show", "T2"]]);
 });
 
@@ -95,8 +99,8 @@ test("the coordinator is live only with an open window and a known terminal", ()
 test("not live: everything but Show agent is disabled, with the tooltip, and still listed", () => {
   const r = report({ needs_you: ["merge", "fix", "answer", "resume"]
     .map((kind, i) => need(kind, kind === "resume" ? null : "T1", at(10 + i))) });
-  const agents = [{ address: "t2", status: "blocked", since: Date.parse(at(20)) }];
-  const { rows: out } = rows(r, { agents, terminals: [] });
+  const gone = reporting("blocked", 20).slice(1); // the coordinator's t1 is not there
+  const { rows: out } = rows(r, { terminals: gone });
   assert.deepEqual(out.map((x) => [x.kind, x.disabled]),
     [["merge", true], ["fix", true], ["answer", true], ["resume", true], ["show", false]]);
   assert.equal(NOT_RUNNING, "Start the coordinator to act on this run.");

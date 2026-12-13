@@ -15,7 +15,7 @@ import { v_flex, InputState, Input } from "gpui-base";
 import { fps_monitor } from "gpui-fps";
 import {
   exec, hc, readTextFile, home, window as appWindow, checking, theme, settings, fonts, panes, focused,
-  spaces, terminals, agents, props, run, notify,
+  spaces, terminals, props, run, notify,
 } from "herdr";
 import {
   MOD, graph, diff, matchRun, others, timeAgo, tabShown, hold, heldFlags, recount, costsAt, crossfade,
@@ -272,8 +272,7 @@ export default class ControlRoom extends View {
   // ---- needs you
 
   needs() {
-    return needsRows(this.report,
-      { agents: agents(), terminals: terminals(), sent: this.sent, file: this.file });
+    return needsRows(this.report, { terminals: terminals(), sent: this.sent, file: this.file });
   }
 
   close() {
