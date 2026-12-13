@@ -21,7 +21,7 @@ import {
   MOD, graph, diff, matchRun, others, timeAgo, tabShown, hold, heldFlags, recount, costsAt, crossfade,
   FLAG_MS, needsRows, rowKey, pruneSent, sentence, deliver, peekable,
 } from "./model.js";
-import { layout, BOX, fit, zoomAt } from "./layout.js";
+import { layout, BOX, CHIP, fit, zoomAt } from "./layout.js";
 import { edgePath, strokePoints, dashPhase, DASH, PILL } from "./edges.js";
 
 const EVERY = 2000;
@@ -45,6 +45,8 @@ const STATUS = {
   red: ["#fb7185", "#22151e", 1.6],
   slate: [SITE.edge, SITE.box, 1.6],
 };
+// An attempt chip's text, by its result; any other is dim.
+const RESULT = { pass: SITE.teal, fail: "#fb7185", timeout: "#fb7185", exit: "#fb7185", running: SITE.sky };
 
 // Herdr's zoom: event positions and sizes are window px, styles are px before the zoom.
 const unzoom = (p) => {
@@ -478,9 +480,21 @@ export default class ControlRoom extends View {
       .text_color(this.scene.finished ? SITE.dim : SITE.sky).child(edge.label);
   }
 
-  // The PR's pill, in the box's corner. Its press stays here: no pan, and no peek.
+  // A task's attempts, one row each, under the box's three lines.
+  trail(node, id, dim, z) {
+    return v_flex().absolute().top(BOX.h * z).left(12 * z).right(12 * z)
+      .children(node.chips.map((chip, i) => div().id(`${id}-chip-${i}`).flex().items_center()
+        .gap(4 * z).h(CHIP.h * z).tooltip(chip.tip)
+        .text_color(this.scene.finished ? dim : RESULT[chip.result] ?? dim)
+        .child(div().min_w(0).truncate().text_size(10 * z).line_height(`${CHIP.h * z}px`)
+          .child(chip.text))
+        .when(chip.running && !this.scene.finished, (el) => el.child(div().flex_none()
+          .text_size(10 * z).line_height(`${CHIP.h * z}px`).frames(SPIN, 90)))));
+  }
+
+  // The PR's pill, beside the box's last line. Its press stays here: no pan, and no peek.
   prPill({ label, url }, z) {
-    return div().id("pr").absolute().bottom(6 * z).right(8 * z).px(5 * z).rounded(5 * z)
+    return div().id("pr").absolute().top((BOX.h - 22) * z).right(8 * z).px(5 * z).rounded(5 * z)
       .bg(SITE.panel).border(1).border_color(SITE.line).text_size(10.5 * z).line_height(`${14 * z}px`)
       .text_color(this.scene.finished ? SITE.dim : SITE.sky).child(label)
       .when(url, (el) => el.cursor_pointer()
@@ -497,28 +511,29 @@ export default class ControlRoom extends View {
     const id = `${this.report.run?.key}-${node.id}`;
     const { term, tip } = peekable(node.task, live);
     const tint = this.tints[node.id];
-    const whole = () => block(0, 0, BOX.w * z, BOX.h * z).rounded(10 * z);
+    const whole = () => block(0, 0, at.w * z, at.h * z).rounded(10 * z);
     const [border, fill, width] = STATUS[tint.base];
     const [overBorder, overFill, overWidth] = STATUS[tint.over];
     const inset = overWidth * z;
     const fading = (el, part) =>
       el.id(`${id}-${part}`).opacity(tint.top ? 1 : 0).transition("opacity", EASE);
-    return block(view.x + at.x * z, view.y + at.y * z, BOX.w * z, BOX.h * z).id(id)
+    return block(view.x + at.x * z, view.y + at.y * z, at.w * z, at.h * z).id(id)
       .when(term, (el) => el.cursor_pointer().on_click(() => { if (!this.panned) this.peek(term); }))
       .when(tip, (el) => el.tooltip(tip))
       .child(whole().border(width * z).border_color(border).bg(fill))
       // The new fill stops inside its border: GPUI paints a faded fill under the border too, which
       // darkens it half-way.
-      .child(fading(block(inset, inset, BOX.w * z - 2 * inset, BOX.h * z - 2 * inset)
+      .child(fading(block(inset, inset, at.w * z - 2 * inset, at.h * z - 2 * inset)
         .rounded(10 * z - inset).bg(overFill), "fill"))
       .child(fading(whole().border(inset).border_color(overBorder), "border"))
-      .child(v_flex().relative().size_full().justify_center().px(12 * z)
+      .child(v_flex().relative().w_full().h(BOX.h * z).justify_center().px(12 * z)
         .child(line(node.heading, 12.5, fg, z).font_weight(600))
         .child(line(node.status, 11, dim, z))
         .when(node.cost, (el) => el.child(line(node.cost, 11, dim, z))))
       .when(node.task.status === "running", (el) => el.child(div().absolute()
         .top(8 * z).right(10 * z).text_size(12 * z).line_height(`${16 * z}px`)
         .text_color(SITE.sky).frames(SPIN, 90)))
+      .when(node.chips.length, (el) => el.child(this.trail(node, id, dim, z)))
       .when(node.pill, (el) => el.child(this.prPill(node.pill, z)));
   }
 

@@ -13,6 +13,26 @@ const elapsed = (from, now) => {
 const unmet = (task) => task.needs.some((n) => !n.met);
 const edgeId = (need, task) => `${need.id}>${task.id}`;
 
+const EFFORT = { medium: "med" };
+const MARK = { pass: "✓", fail: "✗", timeout: "◷", exit: "⎋" };
+
+/** A task's trail, oldest first: [{text, tip, result, running}]. A running chip has no mark: the view
+ *  draws its spinner. `now` is in ms. */
+export function chips(task, now = Date.now()) {
+  return (task.attempts ?? []).map(({ tier, effort, result, cost, started, ended, triage }) => {
+    const agent = [tier, EFFORT[effort] ?? effort].filter(Boolean).join(":");
+    const text = [agent, MARK[result], cost == null ? null : money(cost)].filter(Boolean).join(" ");
+    const running = result === "running";
+    let took = null;
+    if (running) took = `running ${elapsed(started, now)}`;
+    else if (ended) took = `took ${elapsed(started, Date.parse(ended))}`;
+    const tip = started
+      ? [`started ${new Date(started).toTimeString().slice(0, 5)}`, took].filter(Boolean).join(" · ")
+      : "start time unknown";
+    return { text: triage ? `${text} ${triage}` : text, tip, result, running };
+  });
+}
+
 function statusLine(task, now, unlocked) {
   if (DONE.includes(task.status)) {
     if (task.merged && task.verified) return "merged + verified ✓";
@@ -42,6 +62,7 @@ function node(task, now, unlocked) {
     cost: cost && !status.includes(cost) ? cost : null,
     color: color(task),
     worker: task.worker,
+    chips: chips(task, now),
     pill: prPill(task),
     task,
   };

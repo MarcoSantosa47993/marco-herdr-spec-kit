@@ -216,10 +216,28 @@
     {
      "tier": "haiku",
      "effort": "low",
-     "result": "pass",
+     "result": "fail",
      "cost": 0.02,
      "started": "2026-01-05T10:01:00Z",
      "ended": "2026-01-05T10:04:00Z",
+     "triage": null
+    },
+    {
+     "tier": "haiku",
+     "effort": "medium",
+     "result": "fail",
+     "cost": 0.04,
+     "started": "2026-01-05T10:05:00Z",
+     "ended": "2026-01-05T10:09:00Z",
+     "triage": "capability"
+    },
+    {
+     "tier": "sonnet",
+     "effort": "medium",
+     "result": "pass",
+     "cost": 0.11,
+     "started": "2026-01-05T10:10:00Z",
+     "ended": "2026-01-05T10:16:00Z",
      "triage": null
     }
    ],
@@ -334,6 +352,15 @@
    "waiting_on": null,
    "triage": null,
    "attempts": [
+    {
+     "tier": "haiku",
+     "effort": "low",
+     "result": "timeout",
+     "cost": 0.03,
+     "started": "2026-01-05T10:02:00Z",
+     "ended": "2026-01-05T10:12:00Z",
+     "triage": "environment"
+    },
     {
      "tier": "sonnet",
      "effort": "medium",
@@ -650,11 +677,20 @@
     {
      "tier": "haiku",
      "effort": "low",
+     "result": "exit",
+     "cost": 0.01,
+     "started": "2026-01-05T10:00:00Z",
+     "ended": "2026-01-05T10:01:00Z",
+     "triage": "flaky"
+    },
+    {
+     "tier": "sonnet",
+     "effort": "xhigh",
      "result": "fail",
      "cost": 0.02,
-     "started": "2026-01-05T10:01:00Z",
+     "started": "2026-01-05T10:02:00Z",
      "ended": "2026-01-05T10:04:00Z",
-     "triage": null
+     "triage": "brief"
     }
    ],
    "last_handoff_line": null
