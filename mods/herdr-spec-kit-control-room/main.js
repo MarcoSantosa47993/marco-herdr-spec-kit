@@ -2,10 +2,12 @@
 // through `hsk runs` and `hsk report`. `hsk mod install` links this folder into Herdr.
 //
 // Props: {tasks_file} shows that run, else the newest live one. {fixture, fixture_prev?} draws a
-// report from a JSON file instead (screenshots).
+// report from a JSON file instead (screenshots). {fps: true} shows the frame monitor and keeps
+// panning, to measure the frame budget.
 
 import { View, div, PathBuilder } from "gpui-kit";
 import { v_flex } from "gpui-base";
+import { fps_monitor } from "gpui-fps";
 import {
   exec, readTextFile, home, window as appWindow, checking, theme, settings, fonts, panes, focused,
   props,
@@ -99,6 +101,7 @@ export default class ControlRoom extends View {
     const tab = focused()?.tab;
     this.tab = panes().some((p) => p.mod === MOD && p.tab === tab) ? tab : null;
     cx.timer.every(1000, (cx) => this.tick(cx));
+    if (given.fps) this.measure(cx);
     if (given.fixture) {
       cx.spawn((cx) => this.play(given.fixture, given.fixture_prev, cx));
       return;
@@ -198,7 +201,7 @@ export default class ControlRoom extends View {
 
   // ---- motion
 
-  // Rebuilds what is drawn, after a report, a pan or zoom, or the passing of time.
+  // Rebuilds what is drawn, after a report or the passing of time.
   refresh(cx) {
     const now = Date.now();
     const costs = costsAt(this.counts, now);
@@ -212,20 +215,24 @@ export default class ControlRoom extends View {
       this.tints[node.id] = crossfade(this.tints[node.id], verified ? "verified" : node.color);
     }
     this.scene = { g, placed, paths };
-
-    const view = this.view();
-    const moving = view ? paths.filter(([edge]) => edge.animated) : [];
-    this.flow.set_props({
-      view,
-      edges: moving.map(([, { points, length }]) => ({ points, length, color: SITE.teal })),
-    });
-    this.flowing = moving.length;
     this.counting = Object.keys(costs).length > 0;
     this.ticking = Boolean(placed) && g.nodes.some((n) => n.task.status === "running");
     if (this.expire) {
       this.expire = false;
       cx.timer.after(FLAG_MS, (cx) => this.refresh(cx));
     }
+    this.redraw(cx);
+  }
+
+  // The same drawing in a new view, after a pan, zoom or resize: the graph and layout stay.
+  redraw(cx) {
+    const view = this.view();
+    const moving = view ? this.scene?.paths.filter(([edge]) => edge.animated) ?? [] : [];
+    this.flow.set_props({
+      view,
+      edges: moving.map(([, { points, length }]) => ({ points, length, color: SITE.teal })),
+    });
+    this.flowing = moving.length;
     this.animate(cx);
     cx.notify();
   }
@@ -252,6 +259,20 @@ export default class ControlRoom extends View {
     this.moving = null;
   }
 
+  // {fps: true}: the frame monitor on the canvas, and a sweep for ever that pans left and right while
+  // zooming in and out, the way a drag or a pinch does. show_fps_monitor() fails in Herdr's window.
+  measure(cx) {
+    this.fps = true;
+    let n = 0;
+    cx.timer.every(16, (cx) => {
+      if (!this.onScreen()) return;
+      const out = Math.floor(n++ / 60) % 2; // a second or so each way
+      const middle = { x: this.size.width / 2, y: this.size.height / 2 };
+      this.move((view) => zoomAt({ ...view, x: view.x + (out ? -4 : 4) }, middle,
+        out ? 1 / 1.02 : 1.02), cx);
+    });
+  }
+
   // ---- pan, zoom, fit
 
   view() {
@@ -263,7 +284,7 @@ export default class ControlRoom extends View {
     const view = this.view();
     if (!view) return;
     this.manual = change(view);
-    this.refresh(cx);
+    this.redraw(cx);
   }
 
   // The point of a pointer event in the canvas's own px, else its middle.
@@ -291,7 +312,7 @@ export default class ControlRoom extends View {
     const at = unzoom(e.position);
     const { from, view } = this.drag;
     this.manual = { ...view, x: view.x + at.x - from.x, y: view.y + at.y - from.y };
-    this.refresh(cx);
+    this.redraw(cx);
   }
 
   // ---- drawing: every length is a world length times the zoom, as a mod has no transform.
@@ -364,7 +385,7 @@ export default class ControlRoom extends View {
       .on_size_change((size, cx) => {
         const s = unzoom({ x: size.width, y: size.height });
         this.size = { width: s.x, height: s.y };
-        this.refresh(cx);
+        this.redraw(cx);
       })
       .on_mouse_down("left", (e) => {
         const from = unzoom(e.position);
@@ -388,10 +409,11 @@ export default class ControlRoom extends View {
       .when(notice, (el) => el.child(div().absolute().left(12).bottom(12).right(12)
         .when(!placed, (x) => x.top(12).flex().items_center().justify_center())
         .text_size(13).text_color(t.muted).child(notice)))
+      .when(this.fps, (el) => el.child(fps_monitor().frame_budget(16.7).anchor("top_left")))
       .when(placed, (el) => el.child(div().id("fit").absolute().top(12).right(12).px(10).py(4)
         .rounded(6).bg(t.surface).border(1).border_color(t.border).cursor_pointer()
         .text_size(12).text_color(t.foreground).child("Fit")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { this.manual = null; this.refresh(cx); })));
+        .on_click((_e, cx) => { this.manual = null; this.redraw(cx); })));
   }
 }
