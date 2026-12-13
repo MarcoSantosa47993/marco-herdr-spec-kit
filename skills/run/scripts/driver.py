@@ -933,6 +933,7 @@ def tick(path, cfg):
     tf = tasks.TasksFile(path)
     if tf.errors:
         raise hsk.Fail("%s has grammar errors; run tasks.py lint" % path)
+    ledger.record_run(tf)
     with open(os.path.join(tf.dir, ".%s.tick.lock" % tf.prefix), "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1184,6 +1185,7 @@ def load_run(path):
 def pause(path, by="pause"):
     """Write the pause file: tick and drive then do nothing until resume."""
     tf = load_run(path)
+    ledger.record_run(tf)
     hsk.write_text(pause_path(tf), hsk.stamp() + "\n")
     log(hsk.run_key(tf), None, by=by, event="paused")
     return {"ok": True, "paused": True}
@@ -1240,6 +1242,7 @@ def resume(path, tid=None, cfg=None, add_budget=None):
     drive.json's extra_budget_dollars past it or [run] max_run_dollars was raised. Then the tasks budget_cap
     blocked are unblocked too."""
     tf = load_run(path)
+    ledger.record_run(tf)
     key = hsk.run_key(tf)
     if add_budget is not None and not add_budget > 0:
         raise hsk.Fail("--add-budget must be more than 0 dollars")

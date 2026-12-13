@@ -6,8 +6,11 @@ only by scripts. <key> is the spec prefix, or the draft's short name before the 
 
   launched agent  {run, role, session, coordinator_session, term, program, model, effort, task, round,
                    label, since}; a later line with the same session adds fields (e.g. term).
-  coordinator     {run, role: coordinator, session, program, since, until: null}: a window opened by a
-                   state-changing command; {run, role: coordinator, session, until, close: true} ends it.
+  coordinator     {run, role: coordinator, session, program, since, until: null, term}: a window opened by
+                   a state-changing command (term: its Herdr terminal, when it has one);
+                   {run, role: coordinator, session, until, close: true} ends it.
+
+runs/<key>/run.json names the run's tasks file, spec and repos (`record_run`).
 
 Cost is computed from the Claude Code transcripts ($CLAUDE_CONFIG_DIR/projects/*/<session>.jsonl), never
 written by a model: each launched session with its /clear chain and subagents, each coordinator window
@@ -82,6 +85,32 @@ def write_drive(key, **kv):
 def note_change(key):
     """Something in the run changed: restart the idle clock."""
     return write_drive(key, last_change_ts=time.time(), idle=None)
+
+
+def run_meta_path(key):
+    """runs/<key>/run.json: tasks_file, spec, repos."""
+    return os.path.join(run_dir(key), "run.json")
+
+
+def read_run_meta(key):
+    return tasks.read_json(run_meta_path(key))
+
+
+def record_run(tf):
+    """Write run.json when it is missing or differs. Runs no subprocess; a failed write is ignored."""
+    try:
+        repos = {tf.repo_abs(t.get("repo")) for t in tf.tasks()}
+        meta = {"tasks_file": tf.path, "spec": tf.doc_path("specs", "-spec.md"),
+                "repos": sorted(repos - {None})}
+        if read_run_meta(tf.prefix) == meta:
+            return
+        path = run_meta_path(tf.prefix)
+        os.makedirs(run_dir(tf.prefix), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
 
 
 def append(key, record):
@@ -170,13 +199,16 @@ def open_window(key):
     """Called by state-changing commands only. Opens a window for the calling coordinator session on
     this run, closing its window on any other run first. Agents the kit started (HSK_ROLE set) are
     not coordinators and open nothing. A coordinator with no session id (not Claude Code) is
-    registered once as program unknown."""
+    registered once as program unknown. The record carries its Herdr terminal (HC_TERMINAL_ID)."""
     if os.environ.get("HSK_ROLE"):
         return None
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    term = os.environ.get("HC_TERMINAL_ID")
+    where = {"term": term} if term else {}
     if not sid:
         if not any(r.get("role") == "coordinator" and r.get("program") == "unknown" for r in records(key)):
-            return append(key, {"role": "coordinator", "session": None, "program": "unknown", "since": stamp()})
+            return append(key, dict({"role": "coordinator", "session": None, "program": "unknown", "since": stamp(),
+                                     "until": None}, **where))
         return None
     index = os.path.join(state_dir(), "coordinators", sid + ".json")
     current = tasks.read_json(index)
@@ -191,7 +223,8 @@ def open_window(key):
     os.makedirs(os.path.dirname(index), exist_ok=True)
     with open(index, "w", encoding="utf-8") as f:
         json.dump({"run": key, "since": t}, f)
-    return append(key, {"role": "coordinator", "session": sid, "program": "claude", "since": t, "until": None})
+    return append(key, dict({"role": "coordinator", "session": sid, "program": "claude", "since": t,
+                             "until": None}, **where))
 
 
 def close_windows(key):

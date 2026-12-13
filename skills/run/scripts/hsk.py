@@ -647,6 +647,7 @@ def dispatch(path, tid, cfg, escalate=False, context=None):
     if ev:
         return dict(ev, task=tid)
     tf, t = load(path, tid)
+    ledger.record_run(tf)
     log_dispatching(tf, t, escalate)
     o = tf.obj(t)
     with open(o["brief"], encoding="utf-8") as f:
@@ -1136,6 +1137,7 @@ def cmd_triage(a, cfg):
 def cmd_answer(a, cfg):
     """The person's answer to a blocked worker, word for word; the task runs again."""
     tf, t = load(a.file, a.id)
+    ledger.record_run(tf)
     o = tf.obj(t)
     if not o["term"] or not hcio.alive(o["term"]):
         raise Fail("%s has no live agent; set it pending and dispatch again" % a.id)
@@ -1451,6 +1453,12 @@ def cmd_approve(a, cfg):
         remove_key_files(d["drafts"], d["key"])
         ledger.link(d["key"], prefix)
     ledger.open_window(prefix)
+    if a.what == "plan":
+        tasks_file = os.path.join(os.path.dirname(path), prefix + "-tasks.md")
+        if os.path.isfile(tasks_file):
+            tf = tasks.TasksFile(tasks_file)
+            if not tf.errors:
+                ledger.record_run(tf)
     res = ledger.freeze(prefix, cfg.billing(), "spec" if a.what == "spec" else "plan")
     out({"ok": True, "approved": files, "ended": ended, "run": prefix, "cost": res["dollars"],
          "billing": res["billing"], "next": "Tell the person: type /clear, then run /herdr-spec-kit:%s."
