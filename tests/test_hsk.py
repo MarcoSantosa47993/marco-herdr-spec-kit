@@ -207,6 +207,78 @@ class Argv(unittest.TestCase):
             self.assertEqual(code, 2, bad)
             self.assertIn("[planner] argv", err)
 
+    WORKER_AGY = '[workers]\nargv = ["agy", "--model", "gemini-4-carbon-high", "--prompt-interactive", "{prompt}"]\n'
+
+    def test_worker_argv_validation_and_base_argv(self):
+        sys.path.insert(0, SCRIPTS)
+        import hsk
+        import kitconfig
+        unset = kitconfig.Config({})
+        self.assertIsNone(unset.worker_argv())
+        self.assertEqual(hsk.base_argv(unset, "worker", model="haiku", effort="low"),
+                         (["claude", "--model", "haiku"], "low", None))
+        with self.assertRaises(hsk.Fail):
+            hsk.base_argv(unset, "worker")
+        agy_argv = ["agy", "--model", "gemini-4-carbon-high", "--prompt-interactive", "{prompt}"]
+        configured = kitconfig.Config({"workers": {"argv": agy_argv}})
+        self.assertEqual(configured.worker_argv(), agy_argv)
+        self.assertIsNot(configured.worker_argv(), agy_argv)
+        # base_argv returns worker_argv unchanged without substituting the tier model or claude effort.
+        self.assertEqual(hsk.base_argv(configured, "worker", model="haiku", effort="low"),
+                         (agy_argv, None, None))
+        self.assertEqual(hsk.base_argv(configured, "worker"), (agy_argv, None, None))
+        with self.assertRaises(kitconfig.ConfigError):
+            kitconfig.Config({"workers": "bad"}).worker_argv()
+        for bad in ('argv = []', 'argv = "agy"', 'argv = ["agy", 3]', 'argv = ["agy", ""]',
+                    'argv = ["agy", "{prompt}", "{prompt}"]'):
+            self.e.config('[workers]\n%s\n' % bad)
+            code, _, err = self.e.hsk("argv", "--role", "worker", "--run", "x", "--model", "haiku", "--prompt", "p")
+            self.assertEqual(code, 2, bad)
+            self.assertIn("[workers] argv", err)
+
+    def test_worker_argv_runs_another_cli_without_claude_extras(self):
+        self.e.config(self.WORKER_AGY + 'extra_args = ["--verbose"]\ncode_mode = true\n')
+        code, r, err = self.e.hsk("argv", "--role", "worker", "--run", "x", "--model", "haiku", "--effort", "low",
+                                  "--code-mode", "--settings", '{"advisorModel":"opus"}', "--prompt", "go")
+        self.assertEqual(code, 0, err)
+        a = r["argv"]
+        prog = a.index("agy")
+        self.assertEqual(a[prog:], ["agy", "--model", "gemini-4-carbon-high", "--prompt-interactive", "go"])
+        # No tier model substitution and none of the Claude-only extras.
+        self.assertNotIn("haiku", a)
+        self.assertNotIn("--tools", a)
+        self.assertNotIn("--effort", a)
+        self.assertNotIn("--settings", a)
+        self.assertNotIn("--session-id", a)
+        self.assertNotIn("--verbose", a)
+        self.assertFalse([x for x in a if x.startswith("CLAUDE_CODE_PROMPT_CACHE_TTL")])
+        self.assertFalse([x for x in a if "CODE_MODE" in x])
+        self.assertFalse([x for x in a if x.startswith("ENABLE_CLAUDEAI_MCP_SERVERS")])
+        self.assertFalse([x for x in a if x.startswith("SLASH_COMMAND_TOOL_CHAR_BUDGET")])
+        self.assertIn("HSK_ROLE=worker", a)
+        self.assertEqual((r["program"], r["model"], r["effort"], r["session"], r["code_mode"]),
+                         ("agy", "gemini-4-carbon-high", None, None, False))
+        reg = self.e.registry("x")
+        self.assertEqual((reg[-1]["role"], reg[-1]["program"], reg[-1]["model"]),
+                         ("worker", "agy", "gemini-4-carbon-high"))
+        for role in ("planner", "spec", "triage"):
+            _, other, _ = self.e.hsk("argv", "--role", role, "--run", "x", "--prompt", "p")
+            self.assertEqual(other["program"], "claude", role)
+
+    def test_worker_claude_default_path_unchanged(self):
+        self.e.config('[workers]\nextra_args = ["--verbose"]\n')
+        code, r, err = self.e.hsk("argv", "--role", "worker", "--run", "x", "--model", "haiku", "--effort", "low",
+                                  "--prompt", "go")
+        self.assertEqual(code, 0, err)
+        a = r["argv"]
+        prog = a.index(os.path.join(self.e.bin, "claude"))
+        self.assertEqual(a[prog + 1:prog + 3], ["--tools", "Bash,Read,Edit,Write,Glob,Grep,ToolSearch"])
+        self.assertEqual(a[prog + 3:prog + 5], ["--model", "haiku"])
+        self.assertEqual(a[a.index("--effort") + 1], "low")
+        self.assertEqual(a[a.index("--session-id") + 1], r["session"])
+        self.assertIn("CLAUDE_CODE_PROMPT_CACHE_TTL=5m", a)
+        self.assertEqual(a[-2:], ["--verbose", "go"])
+
     def test_an_agent_opens_no_coordinator_window(self):
         env = {"HSK_ROLE": "spec", "HSK_COORDINATOR_SESSION": COORD, "CLAUDE_CODE_SESSION_ID": "agent-own"}
         self.e.hsk("argv", "--role", "spec-review", "--run", "x", "--round", "1", "--prompt", "p", env=env)

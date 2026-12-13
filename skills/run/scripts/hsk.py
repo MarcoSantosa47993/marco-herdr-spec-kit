@@ -132,6 +132,9 @@ def base_argv(cfg, role, model=None, effort=None, round_=None):
             return adapters.with_model(argv, model), effort or e, None
         return ["claude", "--model", model or m], effort or e, None
     if role == "worker":
+        argv = cfg.worker_argv()
+        if argv:
+            return argv, None, None
         if not model:
             raise Fail("a worker needs --model (the tier's model)")
         return ["claude", "--model", model], effort, None
@@ -166,13 +169,15 @@ def make_argv(cfg, role, key, prompt, model=None, effort=None, round_=None, task
         session = str(uuid.uuid4())
     if not ad["session_id"]:
         session = None
-    extra = cfg.get("workers", "extra_args") if role == "worker" else []
+    extra = cfg.get("workers", "extra_args") if role == "worker" and prog == "claude" else []
     if not isinstance(extra, list) or not all(isinstance(a, str) for a in extra):
         raise kitconfig.ConfigError("[workers] extra_args must be a list of strings")
     if "--disable-slash-commands" in extra:
         raise kitconfig.ConfigError("[workers] extra_args: --disable-slash-commands breaks /clear and /effort")
     if any(a == "--tools" or a.startswith("--tools=") for a in extra):
         raise kitconfig.ConfigError("[workers] extra_args: set the tool list with [lean.worker] tools")
+    if prog != "claude":
+        code_mode = False
     if session:
         # The agent's busy marker key: its start session, which the coordinator keeps with the task or
         # in the dispatch file (hcio.busy_path).
@@ -296,7 +301,7 @@ def load(path, tid):
 
 def tset(path, tid, **kv):
     tf = tasks.TasksFile(path)
-    code, data = call_tasks(tasks.cmd_set, tf, tid, ["%s=%s" % (k, v) for k, v in kv.items()])
+    code, data = call_tasks(tasks.cmd_set, tf, tid, ["%s=%s" % (k, "" if v is None else v) for k, v in kv.items()])
     if code:
         raise Fail("tasks set %s failed" % tid)
     return data
@@ -477,6 +482,9 @@ def code_mode_for(cfg, o, model):
     segment decide whether it is wanted; it is then on only if the person has accepted Code Mode in
     Claude Code (else its opt-in dialog would hold the worker, unseen by hc) and the model can run it.
     why is None when Code Mode is not wanted, else a short reason when it is wanted but off."""
+    w_argv = cfg.worker_argv()
+    if w_argv and adapters.program_of(w_argv) != "claude":
+        return False, None
     setting = cfg.code_mode()
     task = o.get("code")
     wanted = (setting is True and task != "off") or (setting == "task" and task == "on")
@@ -547,11 +555,12 @@ def launch(path, tf, t, o, cfg, tier, effort, advisor, message, resume=None, cod
         s = hcio.start(r["argv"], "t%d-%s" % (t.n, t.id), cwd, mode="hc", notify=False,
                        keep=True, outlive=True, label=run_label(tf))
         term = s["term"]
-        ledger.update(key, r["session"], term=term)
+        if r["session"]:
+            ledger.update(key, r["session"], term=term)
         res, info = hcio.confirm_start(term)
         if res == "dialog" and "trust" in (info.get("msg") or "").lower():
             hcio.end(term)
-            if not resume:
+            if not resume and r["session"]:
                 ledger.update(key, r["session"], failed=True)
             tset(path, t.id, status="blocked", owner="", term="", started="")
             ev = {"event": "trust", "folder": cwd,
@@ -569,7 +578,8 @@ def launch(path, tf, t, o, cfg, tier, effort, advisor, message, resume=None, cod
         hcio.end(term)
         if resume:
             return ("no-start", res)
-        ledger.update(key, r["session"], failed=True)
+        if r["session"]:
+            ledger.update(key, r["session"], failed=True)
     tset(path, t.id, term="", owner="")
     if o.get("pr") and o.get("worktree"):
         tset(path, t.id, status="blocked")

@@ -216,6 +216,20 @@ class Config:
             raise ConfigError("[planner] argv may hold {prompt} at most once")
         return list(argv)
 
+    def worker_argv(self):
+        """[workers] argv: the command that starts workers on another agent CLI, or None (claude)."""
+        workers = self.data.get("workers", {})
+        if not isinstance(workers, dict):
+            raise ConfigError("[workers] must be a table")
+        argv = self.get("workers", "argv")
+        if argv is None:
+            return None
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+            raise ConfigError("[workers] argv must be a non-empty list of strings")
+        if sum(a.count("{prompt}") for a in argv) > 1:
+            raise ConfigError("[workers] argv may hold {prompt} at most once")
+        return list(argv)
+
     def tier_model(self, tier):
         return self.get("tiers", tier, "model") or tier
 

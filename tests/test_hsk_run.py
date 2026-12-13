@@ -522,6 +522,27 @@ class Run(unittest.TestCase):
         self.hsk("dispatch", self.tasks, "T1")
         self.assertIn("--no-notify", self.runs("t1-t1")[0])
 
+    def test_worker_argv_dispatch_wait_settle_on_another_cli(self):
+        self.e.config('[workers]\nargv = ["agy", "--model", "gemini-4-carbon-high", "--prompt-interactive", "{prompt}"]\n'
+                      'extra_args = ["--verbose"]\ncode_mode = true\n')
+        write(os.path.join(self.e.claude, ".claude.json"), '{"codeModeCaveatsAcceptedV1": true}')
+        self.tasksfile(["repo . · tier haiku · effort low · gate cmd:true · status pending"])
+        self.rules([{"on": "run", "name": "^t1-", "write": self.report(1), "status": "done", "turn_add": 1}])
+        out = self.hsk("dispatch", self.tasks, "T1")
+        self.assertEqual((out["event"], out["attempt"], out["session"]), ("started", "haiku:low", None))
+        self.assertNotIn("code_mode", out)
+        t = self.task(1)
+        self.assertEqual((t["status"], t["term"], t["session"]), ("running", "f1", None))
+        argv = self.state()["terminals"]["f1"]["argv"]
+        prog = argv.index("agy")
+        self.assertEqual(argv[prog:prog + 4], ["agy", "--model", "gemini-4-carbon-high", "--prompt-interactive"])
+        self.assertIn("Task: T1.", argv[prog + 4])
+        self.assertNotIn("--effort", argv)
+        self.assertNotIn("--verbose", argv)
+        self.assertFalse([x for x in argv if "CODE_MODE" in x or x.startswith("CLAUDE_CODE_PROMPT_CACHE_TTL")])
+        self.assertEqual(self.hsk("wait", self.tasks, "T1")["event"], "done")
+        self.assertEqual(self.hsk("settle", self.tasks, "T1")["event"], "pass")
+
     def test_triage_brief_blocks(self):
         self.tasksfile(["repo . · tier haiku · effort low · gate cmd:true · status pending"])
         triage = os.path.join(self.handoffs, "T1-triage.md")
