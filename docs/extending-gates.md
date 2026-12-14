@@ -52,8 +52,10 @@ missing file is reported as missing, never replaced by a weaker rule.
 
 ## What the run skill does with it
 
-1. The worker pushes and opens the PR, then ends. `hsk settle` records the URL as `pr <url>` and sets
-   the task `waiting`.
+1. The worker commits locally and reports blocked with the branch and commit. The coordinator asks
+   for explicit approval to push that commit and open the PR. Only after a clear yes relayed through
+   `hsk answer` does the worker push and open it. Then `hsk settle` records the URL as `pr <url>` and
+   sets the task `waiting`.
 2. `hsk watch` polls the PR's checks. When they are all green and a `pr.md` applies, it stops with
    `pr_rule_ready`. With no `pr.md`, the task is done.
 3. `hsk pr-rule <tasks-file> T<n>` checks out the task's branch, starts one fresh agent and sends it

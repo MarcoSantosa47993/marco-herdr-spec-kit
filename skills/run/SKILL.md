@@ -38,9 +38,14 @@ Each pass starts with `tasks next <file>`. Act on `state`:
 - `ready`: `hsk dispatch <file> <task>`.
 - `running` (a resume): start `hsk wait <file> <task>` in the background, unless an `hsk pr-rule` you
   started for it still runs: then wait for that command to wake you.
-- `blocked`: tell the person which task and why (the handoff's Status line and reason). Stop. When
-  they answer: if the task has a `term`, pipe their words unedited to `hsk answer <file> T<n>` and
-  start `hsk wait`; if it has none (a trust block), `tasks set <file> T<n> status=pending` and loop.
+- `blocked`: tell the person which task and why (the handoff's Status line and reason). If the
+  handoff says `Push approval: pending`, ask specifically whether to push the named commit to the
+  named branch (and, for the first PR push, open the PR). A clear yes is required for this one push;
+  never infer it from approval of the plan, task, merge policy or an earlier push. If the handoff says
+  `Push approval: declined`, do not ask again unless the person brings it up. If they say no, relay
+  their words and do not push. For any blocked task with a `term`, pipe their words unedited to
+  `hsk answer <file> T<n>` and start `hsk wait`; if it has none (a trust block), `tasks set <file>
+  T<n> status=pending` and loop.
 - `wait`: for each `verify_pending` entry whose task has `merged` (`tasks get <file> T<n>`; on
   `pr: null`, ask the person), run `tasks verify <file> T<n>` in the background. Exit 5 (`result`
   `fail`, or `unknown`: exit 75 or a timeout, never a pass): `tasks set <file> T<n> status=blocked`,
@@ -72,16 +77,18 @@ per event. Never add `sleep`, a loop or a second wait.
 | settle, triage | `pass` | loop |
 | settle | `retry` | start `hsk wait` |
 | settle, triage | `escalated` | tell the person the class and what `reset` did (`backup`, `untracked`, or `reason`), start `hsk wait` |
-| settle, triage, pr-rule, fix, watch | `blocked` | tell the person `why` (and `say`, `class`, `triage` path). Stop. |
+| settle, triage, pr-rule, fix, watch | `blocked` | tell the person `why` (and `say`, `class`, `triage` path). If the handoff says `Push approval: pending`, ask for explicit approval as described above; if declined, stop without asking again. |
 | settle | `waiting` | a `pr` gate (it has `pr`), or a fix round that pushed: loop. Otherwise tell the person `why`; for a manual gate, when they confirm it passed, `hsk settle <file> T<n> --gate-result pass`. |
 
 Run `hsk settle` and `hsk triage` in the background too: they run the gate or the triage agent.
 
 ## PRs
 
-A `pr` gate task is `waiting` once its worker pushed. `hsk watch <file>` polls its PR at no token cost
-and returns one event. Start `hsk watch`, `hsk pr-rule` and `hsk fix` with the background option and
-end your turn.
+A `pr` gate worker commits locally and blocks for the person's explicit approval before its first
+push. After approval, it pushes and opens the PR; `hsk watch <file>` then polls it at no token cost
+and returns one event. A fix worker also commits locally and blocks for a fresh approval before
+each fix push. Start `hsk watch`, `hsk pr-rule` and `hsk fix` with the background option and end your
+turn.
 
 | `event` | Do |
 |---|---|
@@ -91,7 +98,7 @@ end your turn.
 | `main_failed` | the merge commit's CI failed: tell the person the task and the `failed` checks. Stop |
 | `ask` (`checks_failed` or `feedback_found`) | `[checks] on_fail = "ask"`: tell the person its `say` line. Only on their explicit yes, `hsk fix <file> T<n> --yes` |
 | `pr_rule_ready` | `hsk pr-rule <file> T<n>`. It runs one agent turn and returns its own event. Never `hsk wait` or `hsk settle` it |
-| `checks_failed`, `pr_rule_failed`, `feedback_found` | `hsk fix <file> T<n>` |
+| `checks_failed`, `pr_rule_failed`, `feedback_found` | `hsk fix <file> T<n>`; the worker stops at its local commit and the blocked flow above obtains approval before it pushes |
 | `repo_busy` | loop: `hsk watch` brings the task back when its repo is free |
 | `ask` (`push_clears_approval`) | tell the person its `say` line. Only on their explicit yes, `hsk fix <file> T<n> --yes` |
 | `no_checks`, `bot_timeout`, `closed`, `head_moved`, `conflict`, `blocked` | tell the person its `say` line (or `why` and PR). Stop |

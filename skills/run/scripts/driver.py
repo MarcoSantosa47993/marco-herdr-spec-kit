@@ -1,8 +1,8 @@
-"""The kit's post-push commands: what happens to a task after its worker pushed and `hsk watch` found an
+"""The kit's post-push commands: what happens to a task after its worker got approval, pushed and `hsk watch` found an
 event. Standard library only. hsk.py exposes each one as a subcommand.
 
     pr_rule   run the optional pr.md rule once, on a PR whose checks are already green
-    fix       one worker pushes fix commits to the same PR after its checks (or pr.md turn) failed,
+    fix       one worker prepares fix commits for approval, then pushes to the same PR after its checks (or pr.md turn) failed,
               within a round cap, and never on an approved PR a push would clear without --yes
     merge     the only way the kit merges: refuses `never` and `ask` without --yes, re-checks the PR on the
               forge (open, head = the watched green SHA, [checks], [approval], [merge] when), then enqueues
@@ -42,8 +42,12 @@ PR_RULE_MESSAGE = ("CI checks on {pr} are already green; do not wait, poll, comm
 RESUME_FRESH_SECONDS = 300
 CI_LOG_LINES = 40
 FIX_MESSAGE = ("Follow {kit}/skills/build/SKILL.md. Fix round {round} of {allowed} on PR {pr}: {what}. Brief: {brief}. "
-               "Handoff: {handoff}. Failure: {tail}.{details} {rules} Update the handoff, then "
-               "report with python3 \"$HSK\" finish {tasks} {tid} --status done < <handoff file>. Task: {tid}. "
+               "Handoff: {handoff}. Failure: {tail}.{details} {rules} After committing locally, update the handoff "
+               "with `Push approval: pending`, the exact branch, commit hash and subject. Report blocked with "
+               "python3 \"$HSK\" finish {tasks} {tid} --status blocked < <handoff file>, then stop and wait for "
+               "the person's answer through the coordinator. Push only after its `hsk answer` relays a clear yes. "
+               "After the approved push, update the handoff and report done with python3 \"$HSK\" finish {tasks} "
+               "{tid} --status done < <handoff file>. Task: {tid}. "
                "Coordinator: {me}.{custom}")
 
 
@@ -507,8 +511,10 @@ def fix(path, tid, cfg, yes=False):
     handoffs = os.path.dirname(tf.handoff_path(t))
     tail = os.path.join(handoffs, "%s-gate.tail.log" % tid)
     details = ""
-    rules = ("Fix the cause, then commit and push to %s only, the PR's own branch. Never comment on, review or merge "
-             "the PR, and never force-push." % branch)
+    rules = ("Fix the cause and commit locally on %s only, the PR's own branch. Before any push, update the handoff "
+             "with `Push approval: pending`, the branch, commit hash and subject; report blocked with hsk finish and "
+             "wait. Push only after the coordinator relays the person's clear yes through hsk answer. Never comment "
+             "on, review or merge the PR, and never force-push." % branch)
     if event.get("event") == "checks_failed":
         new_tail, ci_notes = failed_tail(tf, t, forge, pr, event, settings.get("ci"), repo_cwd)
         tail = new_tail or tail
@@ -533,13 +539,17 @@ def fix(path, tid, cfg, yes=False):
         what = "review feedback (%s)" % (" and ".join(parts) or "comments")
         bots = settings["approval"]["bots"]
         if bots:
-            rules = ("Address the review feedback, then commit and push to %s only, the PR's own branch. You may "
-                     "reply to a review thread. You may resolve a thread only when its author is a listed bot (%s), "
+            rules = ("Address the review feedback and commit locally on %s only, the PR's own branch. Before any push, "
+                     "update the handoff with `Push approval: pending`, the branch, commit hash and subject; report "
+                     "blocked and wait. Push only after the coordinator relays the person's clear yes through hsk "
+                     "answer. You may reply to a review thread. You may resolve a thread only when its author is a listed bot (%s), "
                      "and only after pushing the fix. Never resolve a human's thread. Never review or merge the PR, "
                      "and never force-push." % (branch, ", ".join(bots)))
         else:
-            rules = ("Address the review feedback, then commit and push to %s only, the PR's own branch. You may "
-                     "reply to a review thread. Never resolve a human's thread (do not resolve any thread on this "
+            rules = ("Address the review feedback and commit locally on %s only, the PR's own branch. Before any push, "
+                     "update the handoff with `Push approval: pending`, the branch, commit hash and subject; report "
+                     "blocked and wait. Push only after the coordinator relays the person's clear yes through hsk "
+                     "answer. You may reply to a review thread. Never resolve a human's thread (do not resolve any thread on this "
                      "round). Never review or merge the PR, and never force-push." % branch)
     elif event.get("event") == "pr_rule_failed":
         what = "its pr.md rule failed (%s)" % event.get("why")

@@ -56,12 +56,16 @@ After you change the skills, reinstall the plugin or bump its version first.
 | 1 | `review` | Fresh-context spec review, or plan review in plan mode (round 1 also checks each task's tier is right sized). Blockers and suggestions; never edits. |
 | 2 | `plan` | Writes a thin plan (task index and spec coverage), the tasks file (repo, tier, gate, needs per task) and one stand-alone brief per task that carries the detail. Lints the tasks file with `tasks.py lint --plan`, has a fresh reviewer check the plan when `review_required` is `true` (skipping the cold reviewer on simple 1–2 task single-repo `D<=1, R<=1` lint-clean plans) and sets `status: approved` only on your explicit yes. Dispatches one planner agent in its own Herdr tab, which reads the code read-only (and, when gates need a build, records a test baseline built outside the repo), writes the files and starts the reviewer when needed; the coordinator relays the result and gets your approval. Before writing the tasks file, the planner asks you once who may merge each PR. Takes a [per-workflow override](#per-workflow-overrides), such as `/herdr-spec-kit:plan planner=sonnet:low`. Dispatches no task. |
 | 3 | `run` | The coordinator. Runs each task as an ephemeral sub-agent of itself (recorded as the task's owner) and checks its gate. On a failed gate it resumes the same agent's session one effort level up (`claude --resume --effort`), then has a read-only triage agent classify the failure; only a `capability` failure moves up a tier (at most 3 worker attempts). Reads and writes the tasks file only through `skills/run/scripts/tasks.py`, and checks each repo is trusted by Claude Code before the first dispatch. |
-| 3 | `build` | What each worker follows: thin slices, tests first, handoff note. |
+| 3 | `build` | What each worker follows: thin slices, tests first, plain commit messages and a handoff note. PR and fix workers stop at the local commit and wait for your explicit yes before each push. |
 | any | `idea-refine` | Refines a vague idea through divergent and convergent thinking. Copied from [Addy Osmani's agent-skills](https://github.com/addyosmani/agent-skills) (MIT; see `skills/idea-refine/LICENSE`). |
 | any | `config` | Edits your local `config.toml`: models (tiers, planner, spec), the reviewer command, timeouts. Run it with no arguments for a guided session, or with `key = value` to set one key. In Claude Code, invoke it as `/herdr-spec-kit:config`, because `/config` is Claude Code's own command. |
 
 Tasks that ship as one PR share a worker: one agent runs them in order, each with its own gate and
-commit. A finished task is `done`, and `accepted` once you sign it off.
+commit. A finished task is `done`, and `accepted` once you sign it off. Before each push, the worker
+stops at its local commit and the coordinator asks you to approve that exact branch and commit. A
+clear yes is needed each time; approval of a plan or an earlier push does not count. Commit messages
+are short, natural sentences with no task prefix, model or tool reference, co-author trailer or
+session link. Claude Code's automatic commit and PR attribution is disabled for workers.
 
 ### One place to talk
 
@@ -82,7 +86,7 @@ Tiers are `haiku`, `sonnet`, `opus`. Each tier's model is set in your local conf
 `[spec] effort`, default `medium`), and the triage agent (`[triage] model`, default `haiku`; `[triage] effort`, default `medium`). Task effort is not in config: the `plan` skill sets
 an `effort` per task, and a task with none runs with no `--effort` flag. Planning favors low effort to save cost (see [skills/run/cost-guidance.md](skills/run/cost-guidance.md); its pricing
 is cached and must be re-verified). Gates are `cmd:<command>`, `pr` or `manual`. On a `pr` gate the
-worker pushes, opens the PR and ends; it never waits on CI. `hsk watch` then follows the PR's checks at no
+worker asks before it pushes and opens the PR, then ends; it never waits on CI. `hsk watch` then follows the PR's checks at no
 token cost (an empty check list never passes), and `hsk fix` starts a fix round when they fail. The `pr`
 gate's optional rule runs once after the checks are green. It is not
 shipped: you write it in `~/.config/herdr-spec-kit/gates/pr.md`, which is your own definition of done

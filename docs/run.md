@@ -148,7 +148,11 @@ returns are looped over inside `hsk`, not in the coordinator's context.
 pass`, `status=done` (with the commit), ends the agent if the task is the last of its group, and
 removes the worktree (`tasks restore`) for non-PR groups. A `manual` gate: `waiting`.
 
-A `pr` gate ends at the push. The worker pushes, opens the PR and reports; it never waits on CI.
+A `pr` gate worker builds and commits locally, then reports blocked with the branch and commit while
+it waits for the person's explicit approval. The coordinator asks whether to push that exact commit
+and open the PR. Only a clear yes relayed through `hsk answer` authorizes that one push; plan
+approval, merge policy, an earlier yes or silence do not. After approval, the worker pushes, opens
+the PR and reports; it never waits on CI.
 `settle` records `pr=`, ends the agent, keeps the Herdr worktree on disk (so `hsk pr-rule` and
 `hsk fix` reuse it until `merged` removes it automatically), sets `status=waiting` and writes the
 task's watch sidecar (`stage=checks`, `head_seen_at`). It writes no cost line: `hsk watch` does once
@@ -250,8 +254,10 @@ On `feedback_found` it includes each thread's author, path, line, URL and body (
 `feedback_instructions`, `feedback_instructions_file`, `checks_instructions`, `checks_instructions_file`),
 their expanded text (`{pr}`, `{head_sha}`, `{branch}`, `{task}`, `{repo}`, `{tasks_file}`) is appended to
 the fix message; a missing file fails closed. It resumes the task's session if its transcript changed in
-the last 5 minutes. The worker fixes, commits and pushes to the PR's own branch only; it never reviews,
-merges or force-pushes. On a review-feedback round it may reply to a thread, and may resolve a thread only
+the last 5 minutes. The worker fixes and commits locally, then reports blocked with the branch and
+commit. The coordinator asks for a fresh, explicit yes before each fix push and relays it through
+`hsk answer`. The worker pushes to the PR's own branch only after that yes; it never reviews, merges
+or force-pushes. On a review-feedback round it may reply to a thread, and may resolve a thread only
 when its author is in `[approval] bots` and only after pushing the fix; it never resolves a human's thread
 (addressed human threads do not re-trigger `feedback_found` on the new head unless new feedback arrives, and
 `ready` waits until the human resolves them).

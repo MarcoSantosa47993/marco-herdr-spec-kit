@@ -1,6 +1,6 @@
 ---
 name: build
-description: How a worker agent builds one planned task. Use when you are started from a spec-kit task brief, or when implementing any change from a stand-alone brief. Works from the brief alone. Thin slices, tests first, commit often, then full checks, a clean tree and a handoff. Never merges.
+description: How a worker agent builds one planned task. Use when you are started from a spec-kit task brief, or when implementing any change from a stand-alone brief. Works from the brief alone. Thin slices, tests first, commit often, then full checks, a clean tree and a handoff. Never pushes without the person's explicit approval; never merges.
 ---
 
 # build
@@ -15,20 +15,29 @@ your handoff. Work from the brief alone.
   your handoff. Don't build it.
 - **You may get more than one task.** A `Next task:` message from your coordinator is your next
   brief: do it on the same branch, with its own commits, handoff and report.
-- **Stop at the report.** Never start `/loop`, a review loop or bot-comment fixing, or push more
-  commits, unless your brief or coordinator asks.
+- **Stop at the report.** Never start `/loop`, a review loop or bot-comment fixing. Any additional
+  push requires a fresh, explicit yes from the person, relayed by the coordinator.
 - **Work on the branch the brief names.** If it already exists, check it out
   and continue: it holds an earlier attempt. If not, create it from the base the brief names. If
   the brief says `none`, do not branch. Don't touch other branches. If a PR for the branch is
-  already open, push to it; do not open a second one.
+  already open, use that PR after push approval; do not open a second one.
 - **Never commit specs or plans.** If the `specs/` or `plans/` folder your brief and handoff live
   in is inside your repo, leave it out of every commit: stage files by name, never `git add -A`.
   A "clean tree" does not count those folders.
-- **Never merge.** If the gate is `pr`, push your task branch and open a pull request, report and
-  end your turn. Otherwise don't push. Never wait on CI, poll checks or comment on the PR: the
-  coordinator watches it.
-- **Fix rounds.** A fix round's message names the PR and what to fix. Fix it, commit and push to the
-  PR's own branch only, update the handoff and report. Never review or merge the PR, and never
+- **Never push without explicit approval.** For a `pr` gate, build and commit locally, then stop
+  before any `git push`, `gh pr create`, or other remote write. Update the handoff with the exact
+  branch, commit hash and commit subject, set `Status: blocked`, and write `Push approval: pending`.
+  Report blocked with `hsk finish`; the coordinator asks the person. Only a clear yes relayed by the
+  coordinator through `hsk answer` authorizes that one push and opening its PR. A plan approval,
+  merge setting, earlier yes, or silence is not push approval. If there is no coordinator, ask the
+  person directly and wait for an explicit yes. If the person says no, record `Push approval: declined`,
+  do not push, and remain blocked unless they later authorize that exact commit. Never wait on CI,
+  poll checks or comment on the PR: the coordinator watches it.
+- **Fix rounds.** A fix round's message names the PR and what to fix. Fix it and commit locally,
+  then update the handoff with the exact branch, commit hash and subject, set `Status: blocked`, and
+  write `Push approval: pending`. Stop before pushing and report blocked. Only a clear yes relayed
+  through `hsk answer` authorizes that one push to the PR's own branch. If the person says no, record
+  `Push approval: declined` and remain blocked. Never review or merge the PR, and never
   force-push. On a check or `pr.md` failure, never comment on the PR. On a review-feedback round,
   you may reply to a review thread, and you may resolve a thread **only** when its author is a
   listed bot named in the coordinator's message and **only after** pushing the fix; **never**
@@ -92,8 +101,11 @@ as one slice and one commit; run the checks once at the start and once at the en
 2. **Green.** The least code that makes it pass.
 3. **Refactor.** Tidy names and duplication. Re-run the test.
 4. **Verify.** Run the whole suite and the linter. Anything you broke is yours to fix now.
-5. **Commit.** One slice, one commit, a message saying what and why, starting with the task ID
-   (`T2: …`).
+5. **Commit.** One slice, one commit, with one short, natural sentence that says what changed
+   (`Fix account sign-in validation.`). Do not add a task-ID prefix, tool or model name, AI
+   attribution, `Co-authored-by` trailer, session link, or other attribution text. Keep the commit
+   subject and body free of any mention of Claude. The subject is enough unless a short body is
+   needed to explain why.
 
 Where a test genuinely can't come first (config, docs, wiring), say why in the commit message and
 verify another way.
@@ -143,6 +155,7 @@ Handoff format, at most 15 lines, for the next agent, not for a human reader:
 **Status:** done | blocked
 **PR:** <url or none>
 **What changed:** <files and behavior, a few lines>
+**Push approval:** pending — <branch, commit hash, subject> | declined | none
 **For later tasks:** <names, paths, decisions, gotchas the next task needs>
 **Noticed but not done:** <out-of-scope items>
 **Agents started:** <address and purpose of each sub-agent, or none>

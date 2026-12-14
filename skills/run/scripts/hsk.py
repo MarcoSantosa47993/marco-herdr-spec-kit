@@ -486,6 +486,9 @@ def worker_settings(advisor):
     settings = statusline_settings()
     if advisor:
         settings["advisorModel"] = advisor
+    # Keep worker commits and PR descriptions free of automatic model attribution. This setting is
+    # passed on every start and resume, so Claude Code cannot add its default co-author/session lines.
+    settings["attribution"] = {"commit": "", "pr": "", "sessionUrl": False}
     return settings
 
 
