@@ -15,7 +15,7 @@ ends. It does not depend on `herdr-task`.
 As a Claude Code plugin:
 
 ```sh
-/plugin install herdr-spec-kit --marketplace craicoverflow/herdr-spec-kit
+/plugin install herdr-spec-kit --marketplace MarcoSantosa47993/marco-herdr-spec-kit
 ```
 
 Then run `python3 <plugin>/skills/run/scripts/hsk.py mod install` to add the control room to Herdr.

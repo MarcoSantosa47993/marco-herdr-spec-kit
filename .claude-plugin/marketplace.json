@@ -1,6 +1,6 @@
 {
-  "name": "herdr-spec-kit",
-  "owner": { "name": "craicoverflow" },
+  "name": "marco-herdr-spec-kit",
+  "owner": { "name": "Marco Santos" },
   "plugins": [
     {
       "name": "herdr-spec-kit",
