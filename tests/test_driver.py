@@ -8,12 +8,13 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fake_gh  # noqa: E402
 from test_hsk import entry, write  # noqa: E402
-from test_watch import FAIL_URL, SHA, URL, WatchCase, waiting  # noqa: E402
+from test_watch import FAIL_URL, SHA, URL, WatchCase, check_card, read_lines, waiting  # noqa: E402
 
 NEW_SHA = "b" * 40
 
@@ -180,7 +181,7 @@ class Fix(WatchCase):
         run = self.hc_runs()
         self.assertEqual(len(run), 1)
         msg = run[0]["argv"][-1]
-        for words in ("Fix round 1 of 2", "push to p/T1 only", "Never comment on, review or merge the PR",
+        for words in ("Fix round 1 of 2", "commit locally on p/T1 only", "Push approval: pending", "Never comment on, review or merge the PR",
                       "never force-push", "--status done", "T1-gate.tail.log"):
             self.assertIn(words, msg)
         with open(os.path.join(self.handoffs, "T1-gate.tail.log")) as f:
@@ -486,6 +487,249 @@ class Fix(WatchCase):
         self.assertEqual(self.task(1).get("status"), "blocked")
 
 
+class FixWithoutPush(WatchCase):
+    """A fix round that pushes nothing: after pr_rule_failed the rule decides; after checks or feedback it blocks."""
+
+    state, failed, agent, hsk, fix = Fix.state, Fix.failed, Fix.agent, Fix.hsk, Fix.fix
+
+    def setUp(self):
+        super().setUp()
+        self.e.env.update(HSK_POLL="0.01", HSK_START_SECONDS="0.3")
+        self.report = os.path.join(self.handoffs, ".T1.report")
+        self.handoff = os.path.join(self.handoffs, "T1.md")
+        write(os.path.join(self.xdg, "herdr-spec-kit", "gates", "pr.md"), "The description of {pr} says why.\n")
+        self.gate_file = os.path.join(self.handoffs, "T1-gate.md")
+
+    def green_pr(self):
+        rec = dict(contexts=self.green(), headRefName="p/T1", headRefOid=SHA)
+        write(self.gh_state, json.dumps({"prs": {URL % 1: fake_gh.pr(URL % 1, **rec)}}))
+
+    def rule_agent(self, result, why):
+        writes = [[self.gate_file, "gate: %s %s\n" % (result, why)],
+                  [os.path.join(self.handoffs, ".T1-gate.md.ok"), {"gate": result}]]
+        with open(self.hc_state) as f:
+            s = json.load(f)
+        s["rules"] = [{"on": "run", "match": "Evaluate this rule once", "status": "done", "turn_add": 1,
+                       "write": writes}]
+        write(self.hc_state, json.dumps(s))
+
+    def description_fix(self):
+        """pr.md fails on the description, and a fix round edits it (as gh pr edit would): no commit."""
+        self.tasksfile([waiting(1)])
+        self.green_pr()
+        self.set_sidecar(1, stage="pr_rule", head_sha=SHA)
+        self.rule_agent("fail", "the description is empty")
+        self.assertEqual(self.hsk("pr-rule", self.tasks, "T1")["event"], "pr_rule_failed")
+        self.agent(push=False)
+        self.assertEqual(self.fix()["event"], "started")
+        self.assertEqual(self.hsk("wait", self.tasks, "T1")["event"], "done")
+        out = self.hsk("settle", self.tasks, "T1")
+        self.assertEqual((out["event"], out["sha"]), ("waiting", SHA))
+        self.assertIn("re-runs the pr.md rule", out["why"])
+        self.assertEqual(self.task(1).get("status"), "waiting")
+        w = self.sidecar(1)
+        self.assertEqual((w["stage"], w["rule_recheck"], w["stage_event"]["event"]), ("pr_rule", True, "pr_rule_ready"))
+        # The watcher hands the rule back to the coordinator, the same event as any pr.md turn.
+        self.assertEqual(self.watch("--once")["event"], "pr_rule_ready")
+
+    def test_a_description_fix_passes_when_the_rule_passes_again(self):
+        self.description_fix()
+        self.rule_agent("pass", "says what and why")
+        self.assertEqual(self.hsk("pr-rule", self.tasks, "T1"), {"event": "checks_passed", "task": "T1"})
+        self.assertEqual(self.task(1).get("status"), "done")
+        w = self.sidecar(1)
+        self.assertEqual(w["stage"], "done")
+        self.assertNotIn("rule_recheck", w)
+        # The watch goes on from the same head: the PR waits for approval, with no person needed before.
+        self.assertEqual(self.watch("--once")["event"], "awaiting_approval")
+        self.assertIn(("T1", "pr_rule_recheck"), [(e["task"], e.get("why")) for e in self.events()])
+
+    def test_a_description_fix_blocks_with_the_rules_reason_when_it_still_fails(self):
+        self.description_fix()
+        self.rule_agent("fail", "the description still has no why")
+        out = self.hsk("pr-rule", self.tasks, "T1")
+        self.assertEqual((out["event"], out["task"], out["why"]), ("blocked", "T1", "the description still has no why"))
+        self.assertIn("still fails: the description still has no why", out["say"])
+        self.assertEqual(self.task(1).get("status"), "blocked")
+        w = self.sidecar(1)
+        self.assertEqual((w["stage"], w["stage_event"]["event"]), ("fix_needed", "pr_rule_failed"))
+        self.assertNotIn("rule_recheck", w)
+        self.assertIn(("T1", "blocked", "pr_rule_still_failed"),
+                      [(e["task"], e.get("status"), e.get("why")) for e in self.events()])
+
+    def test_a_feedback_round_that_only_replied_goes_on_watching(self):
+        self.tasksfile([waiting(1)])
+        self.green_pr()
+        th = {"author": "alice", "bot": False, "path": "a.py", "line": 1, "body": "rename", "url": URL % 1 + "#c1"}
+        self.set_sidecar(1, stage="fix_needed", head_sha=SHA, stage_event={
+            "event": "feedback_found", "task": "T1", "pr": URL % 1, "sha": SHA, "threads": [th], "reviews": []})
+        self.agent(push=False)
+        self.assertEqual(self.fix()["event"], "started")
+        self.assertEqual(self.hsk("wait", self.tasks, "T1")["event"], "done")
+        out = self.hsk("settle", self.tasks, "T1")
+        self.assertEqual((out["event"], out["sha"]), ("waiting", SHA))
+        self.assertIn("without a push", out["why"])
+        self.assertEqual(self.task(1).get("status"), "waiting")
+        w = self.sidecar(1)
+        self.assertEqual(w["stage"], "checks")
+        self.assertNotIn("stage_event", w)
+        self.assertIn(URL % 1 + "#c1", w["handled_comments"])
+        self.assertIn(("T1", "fix_replied"), [(e["task"], e.get("why")) for e in self.events()])
+
+    def test_a_checks_round_that_pushed_nothing_blocks(self):
+        self.failed()
+        self.agent(push=False)
+        self.fix()
+        self.assertEqual(self.hsk("wait", self.tasks, "T1")["event"], "done")
+        out = self.hsk("settle", self.tasks, "T1")
+        self.assertEqual(out["event"], "blocked")
+        self.assertIn("pushed nothing", out["why"])
+        self.assertNotIn("rule_recheck", self.sidecar(1))
+
+
+class ReviewBodyFinding(WatchCase):
+    """A bot's review-body finding with no thread: the round is told to reply on the PR, and a round that only
+    replies is not blocked as having pushed nothing; the watch then leaves that finding alone."""
+
+    state, agent, hsk, fix = Fix.state, Fix.agent, Fix.hsk, Fix.fix
+    BODY = "Risk: medium\nWhy retry twice before failing?"
+
+    def setUp(self):
+        super().setUp()
+        self.e.env.update(HSK_POLL="0.01", HSK_START_SECONDS="0.3")
+        self.report = os.path.join(self.handoffs, ".T1.report")
+        self.handoff = os.path.join(self.handoffs, "T1.md")
+        write(os.path.join(self.xdg, "herdr-spec-kit", "gates", "pr.toml"),
+              '[approval]\nbots = ["review-bot"]\nfeedback = "bots"\n'
+              'assessment_pattern = "Risk:\\\\s*(?P<level>low|medium|high)"\n')
+        rec = dict(contexts=self.green(), headRefName="p/T1", headRefOid=SHA,
+                   reviews=[fake_gh.review("review-bot[bot]", "COMMENTED", bot=True, commit=SHA, body=self.BODY,
+                                           url=URL % 1 + "#r1")])
+        write(self.gh_state, json.dumps({"prs": {URL % 1: fake_gh.pr(URL % 1, **rec)}}))
+
+    def found(self):
+        for _ in range(3):
+            ev = self.watch("--once")
+            if ev["event"] == "feedback_found":
+                return ev
+        self.fail("no feedback_found: %s" % ev)
+
+    def test_a_body_only_finding_gets_a_reply_and_is_not_raised_again(self):
+        self.tasksfile([waiting(1)])
+        ev = self.found()
+        self.assertEqual((ev["threads"], [r["url"] for r in ev["reviews"]]), ([], [URL % 1 + "#r1"]))
+        self.agent(push=False)
+        self.assertEqual(self.fix()["event"], "started")
+        msg = self.hc_runs()[-1]["argv"][-1]
+        self.assertIn("needs a reply on the PR", msg)
+        self.assertIn("Post it even when the round changes nothing", msg)
+        with open(os.path.join(self.handoffs, "T1-gate.tail.log")) as f:
+            self.assertIn("review body, no thread, medium", f.read())
+        self.assertEqual(self.hsk("wait", self.tasks, "T1")["event"], "done")
+        out = self.hsk("settle", self.tasks, "T1")
+        self.assertEqual((out["event"], out["sha"]), ("waiting", SHA))
+        w = self.sidecar(1)
+        self.assertEqual((w["stage"], w["handled_reviews"]), ("checks", [URL % 1 + "#r1"]))
+        for _ in range(3):
+            self.assertNotEqual(self.watch("--once").get("event"), "feedback_found")
+
+    def test_a_thread_finding_alone_gets_no_body_reply_rule(self):
+        self.tasksfile([waiting(1)])
+        th = {"author": "review-bot", "bot": True, "path": "a.py", "line": 1, "body": "rename", "url": URL % 1 + "#c1"}
+        self.set_sidecar(1, stage="fix_needed", head_sha=SHA, stage_event={
+            "event": "feedback_found", "task": "T1", "pr": URL % 1, "sha": SHA, "threads": [th], "reviews": []})
+        self.agent(push=False)
+        self.fix()
+        self.assertNotIn("needs a reply on the PR", self.hc_runs()[-1]["argv"][-1])
+
+
+class AnswerAndNote(WatchCase):
+    """hsk answer with no live agent resumes the task's saved session; hsk fix --note reaches the round."""
+
+    state, failed, agent, hsk, fix = Fix.state, Fix.failed, Fix.agent, Fix.hsk, Fix.fix
+    WORDS = "Keep two retries: the upstream API drops one call in fifty."
+
+    def setUp(self):
+        super().setUp()
+        self.e.env.update(HSK_POLL="0.01", HSK_START_SECONDS="0.3")
+        self.report = os.path.join(self.handoffs, ".T1.report")
+        self.handoff = os.path.join(self.handoffs, "T1.md")
+
+    def settled_fix(self):
+        """A fix round that pushed and settled: the agent is ended, its session saved."""
+        self.failed()
+        self.agent()
+        session = self.fix()["session"]
+        self.assertEqual(self.hsk("wait", self.tasks, "T1")["event"], "done")
+        self.assertEqual(self.hsk("settle", self.tasks, "T1")["event"], "waiting")
+        self.assertIsNone(self.task(1).get("term"))
+        return session
+
+    def answer_rule(self, push=False):
+        writes = [[self.handoff, "# T1 handoff\n**Status:** done\n"], [self.report, {"status": "done"}]]
+        if push:
+            writes.insert(0, [self.gh_state, json.dumps(self.state(head="c" * 40, contexts=[]))])
+        with open(self.hc_state) as f:
+            s = json.load(f)
+        s["rules"] = [{"on": "run", "match": "Keep two retries", "status": "working",
+                       "then": [{"delay": 0.2, "status": "done", "turn_add": 1, "write": writes}]}]
+        write(self.hc_state, json.dumps(s))
+
+    def test_answer_resumes_the_saved_session_and_puts_the_pr_back(self):
+        session = self.settled_fix()
+        self.e.transcript(session, ['{"type": "user"}'])
+        before = self.sidecar(1)["stage"]
+        self.answer_rule()
+        code, out, err = self.e.hsk("answer", self.tasks, "T1", stdin=self.WORDS + "\n")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((out["ok"], out["resumed"]), (True, session))
+        argv = self.hc_runs()[-1]["argv"]
+        self.assertEqual(argv[argv.index("--resume") + 1], session)
+        self.assertEqual(argv[-1], self.WORDS)
+        t = self.task(1)
+        self.assertEqual((t.get("status"), t.get("attempts")), ("running", "haiku:low"))  # no new attempt
+        self.assertEqual(self.sidecar(1)["stage"], "fixing")
+        self.assertEqual(self.sidecar(1)["fix_rounds"], 1)  # an answer is not a fix round
+        self.assertEqual(self.hsk("wait", self.tasks, "T1")["event"], "done")
+        out = self.hsk("settle", self.tasks, "T1")
+        self.assertEqual(out["event"], "waiting")
+        self.assertEqual(self.task(1).get("status"), "waiting")
+        w = self.sidecar(1)
+        self.assertEqual(w["stage"], before)
+        self.assertNotIn("answer_round", w)
+        self.assertIn(session, [e.get("resumed") for e in self.events() if e.get("event") == "answered"])
+        self.assertIn("answer_replied", [e.get("why") for e in self.events()])
+        self.assertNotIn(self.WORDS, json.dumps(self.events()))
+
+    def test_an_answer_that_pushes_is_followed_like_a_fix_push(self):
+        session = self.settled_fix()
+        self.e.transcript(session, ['{"type": "user"}'])
+        self.answer_rule(push=True)
+        code, out, err = self.e.hsk("answer", self.tasks, "T1", stdin=self.WORDS)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.hsk("wait", self.tasks, "T1")["event"], "done")
+        out = self.hsk("settle", self.tasks, "T1")
+        self.assertEqual((out["event"], out["sha"]), ("waiting", "c" * 40))
+        self.assertEqual(self.sidecar(1)["stage"], "checks")
+
+    def test_answer_without_a_live_agent_or_saved_session_fails_and_changes_nothing(self):
+        self.tasksfile([waiting(1, "blocked")])
+        code, out, err = self.e.hsk("answer", self.tasks, "T1", stdin=self.WORDS)
+        self.assertEqual(code, 1)
+        self.assertIn("no saved session", err)
+        self.assertEqual(self.task(1).get("status"), "blocked")
+        self.assertEqual(self.hc_runs(), [])
+
+    def test_fix_note_reaches_the_rounds_prompt(self):
+        self.failed()
+        self.agent()
+        self.assertEqual(self.fix("--note", self.WORDS)["event"], "started")
+        msg = self.hc_runs()[-1]["argv"][-1]
+        self.assertIn("The person's note for this round, word for word:\n" + self.WORDS, msg)
+        self.assertIn(("T1", True), [(e["task"], e.get("note")) for e in self.events() if e.get("by") == "fix"])
+        self.assertNotIn(self.WORDS, json.dumps(self.events()))
+
+
 class Merge(WatchCase):
     """hsk merge: refuses never and ask without --yes, re-checks the PR on the forge, then enqueues on a merge
     queue or merges on the exact head SHA. No logged gh call ever carries --admin or --auto."""
@@ -683,6 +927,24 @@ class Merge(WatchCase):
 RUNNING = "repo . · tier haiku · effort low · gate cmd:true · status running · term f1 · owner tick · attempts haiku:low"
 
 
+class CardMerge(WatchCase):
+    """hsk merge applies the check card's cap: an `auto` line whose card says `ask` needs --yes."""
+
+    gh, gh_log, merge_calls = Merge.gh, Merge.gh_log, Merge.merge_calls
+    ready_pr, merge, refused, merged_ok = Merge.ready_pr, Merge.merge, Merge.refused, Merge.merged_ok
+
+    def test_card_that_says_ask_refuses_without_yes(self):
+        kb = os.path.join(self.e.root, "kb")
+        write(os.path.join(kb, "checks", "c.md"),
+              "---\ntype: check\nstatus: approved\nrun: c.sh\nmerge_advice: ask\n---\n")
+        self.e.env["HSK_CONFIG_JSON"] = json.dumps({"kb": {"dir": kb}})
+        self.ready_pr(merge="auto · verify check:c")
+        self.refused(words="ask")
+        self.assertIn(("T1", "ask_without_yes"),
+                      [(e.get("task"), e.get("why")) for e in self.events()])
+        self.merged_ok("--yes")
+
+
 class TickCase(WatchCase):
     """hsk tick outside Herdr: HC_TERMINAL_ID unset, so workers start with --no-parent and owner tick."""
 
@@ -766,6 +1028,55 @@ class DispatchEvent(TickCase):
         self.assertLess(kinds.index("dispatching"), kinds.index("dispatch"))
 
 
+class Trial(TickCase):
+    """hsk tick tells the person why the pre-merge trial lowered the merge."""
+
+    def ready_task(self, merge, **card):
+        check_card(self, **card)
+        self.tasksfile([waiting(1, "done") + " · merge %s · verify check:c" % merge])
+        self.pr_records({1: dict(contexts=self.green(), reviewDecision="APPROVED", headRefName="p/T1",
+                                 headRefOid=SHA)})
+
+    def test_a_refused_trial_says_why_when_it_asks(self):
+        self.ready_task("auto", status="draft")
+        out = self.tick()
+        self.assertEqual((out["step"], out.get("inbox")), ("ask", "merge"), out)
+        self.assertIn("T1's merge is ask: card c is draft, not approved; ", out["say"])
+        self.assertIn("hsk merge %s T1 --yes" % self.tasks, out["say"])
+
+    def test_the_notice_says_why_too(self):
+        self.ready_task("auto", advice="never", exit_code=1)
+        out = self.tick()
+        self.assertEqual(out["step"], "notice", out)
+        self.assertIn("T1's merge is never: check card c says never", out["say"])
+
+
+class ReviewGateNotices(TickCase):
+    """hsk tick tells the person a watcher notice's say line, without stopping the run or using the inbox."""
+
+    def test_awaiting_approval_is_a_notice(self):
+        self.tasksfile([waiting(1, "done")])
+        self.pr_records({1: dict(contexts=self.green(), reviewDecision="REVIEW_REQUIRED", headRefName="p/T1",
+                                 headRefOid=SHA)})
+        out = self.tick()
+        self.assertEqual((out["step"], out["event"], out["task"]), ("notice", "awaiting_approval", "T1"), out)
+        self.assertIn("waits for approval on `aaaaaaa`", out["say"])
+        self.assertNotIn("inbox", out)
+        self.assertFalse(os.path.exists(self.inbox))
+
+    def test_bot_assessed_is_a_notice(self):
+        write(os.path.join(self.xdg, "herdr-spec-kit", "gates", "pr.toml"),
+              '[approval]\nbots = ["review-bot"]\nassessment_pattern = "Risk:\\\\s*(?P<level>\\\\w+)"\n')
+        self.tasksfile([waiting(1)])
+        self.pr_records({1: dict(contexts=self.green(), headRefName="p/T1", headRefOid=SHA, reviews=[
+            fake_gh.review("review-bot", "COMMENTED", bot=True, commit=SHA, body="Risk: low")])})
+        out = self.tick()
+        self.assertEqual((out["step"], out["event"]), ("notice", "bot_assessed"), out)
+        self.assertEqual(out["say"], "review-bot rated risk low on `aaaaaaa` (PR #1). Approval is still needed "
+                                     "before ready.")
+        self.assertFalse(os.path.exists(self.inbox))
+
+
 class VerifyBlocks(TickCase):
     """A verify that fails or cannot be evaluated blocks the task, and the event says which."""
 
@@ -787,6 +1098,46 @@ class VerifyBlocks(TickCase):
         say, whys = self.verify("exit 1")
         self.assertEqual(whys, ["verify failed"])
         self.assertRegex(say, r"^T1's verify failed after the merge; log: .*T1-verify\.log$")
+
+
+class VerifyRefused(TickCase):
+    """Only exit 0 of a post-merge verify passes: a refused card and any other code block the task."""
+
+    def merged_task(self, verify):
+        self.tasksfile(["repo . · tier haiku · effort low · gate pr · verify %s · status done · pr %s"
+                        " · merged 2026-12-11T10:00:00Z" % (verify, URL % 1)])
+
+    def assert_blocked(self, why):
+        self.assertEqual(self.task(1).get("status"), "blocked")
+        self.assertIsNone(self.task(1).get("verified"))
+        self.assertNotIn("verified", [e.get("event") for e in self.events()])
+        self.assertEqual([e["why"] for e in self.events() if e.get("event") == "blocked"], [why])
+
+    def test_a_refused_card_blocks_with_its_why(self):
+        kb = check_card(self, status="draft")
+        self.merged_task("check:c")
+        out = self.tick()
+        self.assertEqual((out["step"], out["event"], out["task"]), ("verify", "blocked", "T1"))
+        self.assertEqual(out["say"], "T1's verify refused after the merge: "
+                                     "verify refused: card c is draft, not approved")
+        self.assertEqual(read_lines(os.path.join(kb, "checks", "ran")), [])
+        # `record` logs the blocked step; its why is what the run log keeps.
+        self.assert_blocked("verify refused")
+
+    def test_any_other_exit_code_blocks(self):
+        import driver
+        import tasks
+        self.merged_task("cmd:true")
+        env = {k: v for k, v in self.e.env.items() if v is not None}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(tasks, "cmd_verify", return_value=1):
+            step, ev = driver.Tick(self.tasks, None).on_next()
+        self.assertEqual((step, ev), ("verify", {
+            "event": "blocked", "task": "T1", "why": "verify failed",
+            "say": "T1's verify failed after the merge (exit 1)"}))
+        self.assertEqual(self.task(1).get("status"), "blocked")
+        self.assertIsNone(self.task(1).get("verified"))
+        self.assertNotIn("verified", [e.get("event") for e in self.events()])
 
 
 class Tick(TickCase):

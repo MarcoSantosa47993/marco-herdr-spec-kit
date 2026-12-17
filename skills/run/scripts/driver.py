@@ -34,7 +34,8 @@ import ledger
 import tasks
 import watch
 
-PR_RULE_MESSAGE = ("CI checks on {pr} are already green; do not wait, poll, comment or merge. Evaluate this rule "
+PR_RULE_MESSAGE = ("CI checks on {pr} are already green; do not wait, poll, comment or merge. Never "
+                   "push, whatever the rule says: if it needs a commit, report fail with what to change. Evaluate this rule "
                    "once:\n{rule}\nReport once with python3 \"$HSK\" finish {tasks} {tid} --gate pass|fail (reason on "
                    "stdin), then end your turn.")
 
@@ -46,9 +47,14 @@ FIX_MESSAGE = ("Follow {kit}/skills/build/SKILL.md. Fix round {round} of {allowe
                "with `Push approval: pending`, the exact branch, commit hash and subject. Report blocked with "
                "python3 \"$HSK\" finish {tasks} {tid} --status blocked < <handoff file>, then stop and wait for "
                "the person's answer through the coordinator. Push only after its `hsk answer` relays a clear yes. "
-               "After the approved push, update the handoff and report done with python3 \"$HSK\" finish {tasks} "
-               "{tid} --status done < <handoff file>. Task: {tid}. "
-               "Coordinator: {me}.{custom}")
+               "After the approved push, or when the round needs no commit, update the handoff and report done with "
+               "python3 \"$HSK\" finish {tasks} {tid} --status done < <handoff file>. Task: {tid}. "
+               "Coordinator: {me}.{custom}{note}")
+
+# A finding in a review body has no thread to reply on: the round answers it on the PR itself.
+BODY_REPLY = ("A finding in a review body, with no thread, needs a reply on the PR: post one PR comment that links the "
+              "review and says what you changed or why not. Post it even when the round changes nothing; a round "
+              "that only replies reports done without a push.")
 
 
 def log(key, tid, by="pr-rule", **record):
@@ -239,6 +245,7 @@ def settle(path, tid, got, head_before):
     except hsk.Fail:
         snap = {}
     w = watch.read_sidecar(tf, t)
+    recheck = w.pop("rule_recheck", None)
     n = len([a for a in (t.get("attempts") or "").split(">") if a])
     moved = bool(snap.get("head_sha")) and bool(head_before) and snap["head_sha"] != head_before
 
@@ -272,13 +279,20 @@ def settle(path, tid, got, head_before):
         hsk.tset(path, tid, status="waiting")
         log(key, tid, status="waiting", was="running", stage="checks", why="fix_pushed", sha=snap.get("head_sha"))
         return {"event": "fix_pushed", "task": tid}
-    hsk.tset(path, tid, status="waiting")
     hsk.write_text(os.path.join(os.path.dirname(tf.handoff_path(t)), "%s-gate.tail.log" % tid), why + "\n")
     write_cost("fail")
     event = {"event": "pr_rule_failed", "task": tid, "why": why}
     w["stage"] = "fix_needed"
     w["stage_event"] = dict(event, pr=pr)
     watch.write_sidecar(tf, t, w)
+    if recheck:
+        # The re-check after a fix round that needed no push: the fix did not satisfy the rule.
+        hsk.tset(path, tid, status="blocked")
+        log(key, tid, status="blocked", was="running", stage="fix_needed", why="pr_rule_still_failed")
+        return {"event": "blocked", "task": tid, "pr": pr, "why": why,
+                "say": "%s's fix round %s changed %s without a push, and its pr.md rule still fails: %s"
+                       % (tid, w.get("fix_rounds"), pr, why)}
+    hsk.tset(path, tid, status="waiting")
     log(key, tid, status="waiting", was="running", stage="fix_needed", why="pr_rule_failed")
     return event
 
@@ -393,7 +407,8 @@ def feedback_tail(tf, t, pr, event):
         who = rv.get("author") or "bot"
         url = " (%s)" % rv["url"] if rv.get("url") else ""
         body = (rv.get("body") or "").strip() or "(changes requested)"
-        items.append("- %s (CHANGES_REQUESTED)%s: %s" % (who, url, body))
+        level = ", %s" % rv["bot_assessment"] if rv.get("bot_assessment") else ""
+        items.append("- %s (review body, no thread%s)%s: %s" % (who, level, url, body))
     body_text = "\n".join(["Review feedback on %s at %s:" % (pr, event.get("sha"))] + items)
     hsk.write_text(log_path, body_text + "\n")
     tail = os.path.join(handoffs, "%s-gate.tail.log" % t.id)
@@ -448,8 +463,9 @@ def fresh_session(session):
     return None
 
 
-def fix(path, tid, cfg, yes=False):
-    """One fix round on a pushed PR whose checks or pr.md turn failed. Returns the event."""
+def fix(path, tid, cfg, yes=False, note=None):
+    """One fix round on a pushed PR whose checks or pr.md turn failed. `note`: the person's words for the
+    round, passed in unedited. Returns the event."""
     ev = budget_gate(path, cfg)
     if ev:
         return dict(ev, task=tid)
@@ -538,19 +554,20 @@ def fix(path, tid, cfg, yes=False):
             parts.append("%d review%s requesting changes" % (nr, "" if nr == 1 else "s"))
         what = "review feedback (%s)" % (" and ".join(parts) or "comments")
         bots = settings["approval"]["bots"]
+        body = (" " + BODY_REPLY) if nr else ""
         if bots:
             rules = ("Address the review feedback and commit locally on %s only, the PR's own branch. Before any push, "
                      "update the handoff with `Push approval: pending`, the branch, commit hash and subject; report "
                      "blocked and wait. Push only after the coordinator relays the person's clear yes through hsk "
                      "answer. You may reply to a review thread. You may resolve a thread only when its author is a listed bot (%s), "
-                     "and only after pushing the fix. Never resolve a human's thread. Never review or merge the PR, "
-                     "and never force-push." % (branch, ", ".join(bots)))
+                     "and only after pushing the fix. Never resolve a human's thread.%s Never review or merge the PR, "
+                     "and never force-push." % (branch, ", ".join(bots), body))
         else:
             rules = ("Address the review feedback and commit locally on %s only, the PR's own branch. Before any push, "
                      "update the handoff with `Push approval: pending`, the branch, commit hash and subject; report "
                      "blocked and wait. Push only after the coordinator relays the person's clear yes through hsk "
                      "answer. You may reply to a review thread. Never resolve a human's thread (do not resolve any thread on this "
-                     "round). Never review or merge the PR, and never force-push." % branch)
+                     "round).%s Never review or merge the PR, and never force-push." % (branch, body))
     elif event.get("event") == "pr_rule_failed":
         what = "its pr.md rule failed (%s)" % event.get("why")
     else:
@@ -569,10 +586,12 @@ def fix(path, tid, cfg, yes=False):
     tf, t = hsk.load(path, tid)
     o = tf.obj(t)
     custom = ("\n" + "\n".join(custom_blocks)) if custom_blocks else ""
+    note_text = ("\nA note is not push approval. The person's note for this round, word for word:\n" + note) if note else ""
     message = FIX_MESSAGE.format(kit=hsk.KIT, round=rounds + 1, allowed=allowed, pr=pr, what=what, brief=o["brief"],
                                  handoff=o["handoff"] if o["handoff_exists"] else "none",
                                  tail=tail if os.path.exists(tail) else "none", details=details, rules=rules,
-                                  tasks=o["tasks"], tid=tid, me=hsk.owner(), custom=custom)
+                                  tasks=o["tasks"], tid=tid, me=hsk.owner(), custom=custom,
+                                 note=note_text)
     tier, effort = t.get("tier") or o["worker_tier"], t.get("effort") or o["effort"]
     advisor = o.get("attempt_advisor") or o["advisor"]
     resume = fresh_session(t.get("session"))
@@ -596,7 +615,8 @@ def fix(path, tid, cfg, yes=False):
     hsk.tset(path, tid, status="running", attempts="+" + token, owner=hsk.owner(), term=term, tab="",
              started=start, session=session, triage="")
     hsk.save_wait(tf, t, kind="report", turn=0, since_ts=start_ts)
-    log(key, tid, by="fix", status="running", was="waiting", stage="fixing", term=term, round=rounds + 1)
+    log(key, tid, by="fix", status="running", was="waiting", stage="fixing", term=term, round=rounds + 1,
+        **({"note": True} if note else {}))
     return hsk.started_event(term, token, branch, session, res, info, **extra)
 
 
@@ -743,7 +763,9 @@ def settle_fix(path, tid):
         head = snapshot(pr).get("head_sha")
     except hsk.Fail:
         head = None
-    if head and w.get("head_sha") and head != w["head_sha"]:
+    # An answer round compares with the head when the answer went in; a fix round with the watched head.
+    base = (w.get("answer_round") or {}).get("head") or w.get("head_sha")
+    if head and base and head != base:
         prev = w.get("stage_event") or {}
         if prev.get("event") == "feedback_found":
             listed_bots = {watch.login_key(b) for b in tasks.pr_toml(tf, t)[0]["approval"]["bots"]}
@@ -751,7 +773,7 @@ def settle_fix(path, tid):
                 if not th.get("bot") and watch.login_key(th.get("author")) not in listed_bots:
                     watch.apply_mark(w, {"handled_comments": watch.thread_key(th)})
         w.update(stage="checks", head_seen_at=hsk.stamp())
-        for k in ("stage_event", "bot_seen_at", "bot_seen_sha", "bot_timeout_sha"):
+        for k in ("stage_event", "bot_seen_at", "bot_seen_sha", "bot_timeout_sha", "answer_round"):
             w.pop(k, None)
         watch.write_sidecar(tf, t, w)
         watch.mark_kit_push(tf, t)
@@ -759,6 +781,24 @@ def settle_fix(path, tid):
         log(key, tid, by="fix", status="waiting", was="running", stage="checks", why="fix_pushed", sha=head)
         return {"event": "waiting", "task": tid, "pr": pr, "why": "fix pushed; hsk watch follows its checks",
                 "sha": head, "restored": rr.get("restored")}
+    prev = w.get("stage_event") or {}
+    if prev.get("event") == "pr_rule_failed" and head and head == w.get("head_sha"):
+        # A pr.md failure can be fixed without a commit (the PR's description, say): the rule itself decides,
+        # re-run on the PR as it is now. Pass: done, and the watch goes on; fail: blocked with its reason.
+        code, rule = hsk.call_tasks(tasks.cmd_gate_rule, tf, tid, None)
+        path_rule = rule.get("path")
+        if path_rule:
+            w.update(stage="pr_rule", rule_recheck=True,
+                     stage_event={"event": "pr_rule_ready", "task": tid, "pr": pr, "rule": path_rule})
+            watch.write_sidecar(tf, t, w)
+            hsk.tset(path, tid, status="waiting")
+            log(key, tid, by="fix", status="waiting", was="running", stage="pr_rule", why="pr_rule_recheck",
+                sha=head)
+            return {"event": "waiting", "task": tid, "pr": pr, "sha": head,
+                    "why": "the fix round pushed nothing; hsk watch re-runs the pr.md rule on the PR as it is now",
+                    "restored": rr.get("restored")}
+    if head and head == base and (prev.get("event") == "feedback_found" or w.get("answer_round")):
+        return settle_reply(path, tid, tf, t, w, head, rr)
     w["stage"] = "fix_needed"
     write_cost(path, tid, w, "fail")
     watch.write_sidecar(tf, t, w)
@@ -769,12 +809,46 @@ def settle_fix(path, tid):
             "restored": rr.get("restored")}
 
 
+def settle_reply(path, tid, tf, t, w, head, rr):
+    """A round that reported done without a push, after review feedback or the person's answer: it replied
+    on the PR. Review feedback it answered is marked handled (a human's thread still waits for its author to
+    resolve it) and the watch goes on from the same head; an answer round puts the PR back where it was."""
+    key, pr = hsk.run_key(tf), t.get("pr")
+    prev = w.get("stage_event") or {}
+    answer = w.pop("answer_round", None)
+    if prev.get("event") == "feedback_found":
+        watch.apply_mark(w, {"handled_reviews": [watch.review_key(rv) for rv in prev.get("reviews") or []],
+                             "handled_comments": [watch.thread_key(th) for th in prev.get("threads") or []]})
+        w.update(stage="checks", head_seen_at=hsk.stamp())
+        w.pop("stage_event", None)
+        status, why = "waiting", "fix_replied"
+    else:
+        w["stage"] = answer.get("stage") or "checks"
+        status, why = answer.get("status") or "waiting", "answer_replied"
+    watch.write_sidecar(tf, t, w)
+    hsk.tset(path, tid, status=status)
+    log(key, tid, by="fix", status=status, was="running", stage=w["stage"], why=why, sha=head)
+    return {"event": "waiting" if status == "waiting" else status, "task": tid, "pr": pr, "sha": head,
+            "why": "the round replied on the PR without a push; hsk watch goes on from the same head",
+            "restored": rr.get("restored")}
+
+
 def fix_failed(path, tid, reason, result):
     """A fix round that exited, went silent or timed out: never the pre-push ladder (no triage, no
     escalation, no tasks reset on a pushed branch). The task blocks for the person."""
     rr = end_fix_agent(path, tid)
     tf, t = hsk.load(path, tid)
     w = watch.read_sidecar(tf, t)
+    answer = w.pop("answer_round", None)
+    if answer:
+        # The person's answer, resumed on the saved session, ended without a report: no fix round was spent.
+        w["stage"] = answer.get("stage") or "checks"
+        watch.write_sidecar(tf, t, w)
+        hsk.tset(path, tid, status="blocked")
+        log(hsk.run_key(tf), tid, by="answer", status="blocked", was="running", why="answer_" + reason)
+        return {"event": "blocked", "task": tid, "pr": t.get("pr"), "why": "the answered agent ended: %s" % reason,
+                "say": "%s's agent, resumed with the person's answer, ended (%s) without a report." % (tid, reason),
+                "restored": rr.get("restored")}
     write_cost(path, tid, w, result)
     w["stage"] = "fix_needed"
     watch.write_sidecar(tf, t, w)
@@ -920,6 +994,8 @@ PERSON_EVENTS = ("blocked", "dialog", "trust", "ask", "closed", "head_moved", "c
                  "idle")
 # Watcher events whose record is the whole step.
 RECORD_ONLY = ("main_passed", "merged", "checks_passed")
+# Watcher events the coordinator tells the person (their `say` line) without stopping the run.
+NOTICES = ("bot_assessed", "awaiting_approval", "on_ready_failed")
 
 
 def inbox_write(key, event, tid, kind, say):
@@ -1062,6 +1138,8 @@ class Tick:
                                    tid, name, ev.get("pr"), path, tid))
         if name == "ready":
             policy = ev.get("effective_merge")
+            why = ev.get("merge_reason")
+            lowered = "%s's merge is %s: %s; " % (tid, policy, why) if why else ""
             if policy == "auto":
                 try:
                     return "merge", merge(path, tid)
@@ -1070,11 +1148,15 @@ class Tick:
                                      "say": "the kit did not merge %s: %s" % (ev.get("pr"), e)}
             if policy == "ask":
                 return "ask", {"event": "ready", "task": tid, "kind": "merge", "pr": ev.get("pr"),
-                               "say": "%s is ready to merge; on the person's yes, hsk merge %s %s --yes"
-                                      % (ev.get("pr"), path, tid)}
+                               "say": "%s%s is ready to merge; on the person's yes, hsk merge %s %s --yes"
+                                      % (lowered, ev.get("pr"), path, tid)}
+            if lowered:
+                return "notice", dict(ev, say="%s%s is ready for the person to merge" % (lowered, ev.get("pr")))
             return "notice", dict(ev)
         if name in RECORD_ONLY:
             return name, dict(ev)
+        if name in NOTICES:
+            return "notice", dict(ev)
         if name == "ask":
             return "ask", dict(ev, say=ev.get("say") or "%s: %s on %s needs your yes" % (tid, ev.get("kind"),
                                                                                          ev.get("pr")))
@@ -1100,16 +1182,21 @@ class Tick:
                 code, r = hsk.call_tasks(tasks.cmd_verify, tf, v["id"], 1800)
             except tasks.Usage as e:
                 code, r = 5, {"log": str(e)}
-            if code == 5:
-                hsk.tset(self.path, v["id"], status="blocked")
-                unknown = r.get("result") == "unknown"
-                why, what = (("verify unknown", "could not evaluate (unknown)") if unknown
-                             else ("verify failed", "failed"))
-                return "verify", {"event": "blocked", "task": v["id"], "why": why,
-                                  "say": "%s's verify %s after the merge; log: %s" % (v["id"], what, r.get("log"))}
             if code == 0:
                 log(self.key, v["id"], by="tick", event="verified")
-            return "verify", {"event": "verified", "task": v["id"]}
+                return "verify", {"event": "verified", "task": v["id"]}
+            # Anything else blocks: a code that is not 0 is never a pass.
+            hsk.tset(self.path, v["id"], status="blocked")
+            if code != 5:
+                why, say = "verify failed", "failed after the merge (exit %s)" % code
+            elif r.get("result") == "refused":
+                why, say = "verify refused", "refused after the merge: verify refused: %s" % r.get("why")
+            elif r.get("result") == "unknown":
+                why, say = "verify unknown", "could not evaluate (unknown) after the merge; log: %s" % r.get("log")
+            else:
+                why, say = "verify failed", "failed after the merge; log: %s" % r.get("log")
+            return "verify", {"event": "blocked", "task": v["id"], "why": why,
+                              "say": "%s's verify %s" % (v["id"], say)}
         if nx.get("state") == "complete":
             return "complete", None
         if nx.get("state") == "blocked" and not tasks.read_inbox(tf):
@@ -1246,6 +1333,28 @@ def stop(path, by="stop"):
     return res
 
 
+def stop_task(path, tid):
+    """End one task's agent and block the task. Its branch and worktree are left as they are, so a retry
+    carries on from them."""
+    tf = load_run(path)
+    t = tf.task(tid)
+    w = watch.read_sidecar(tf, t)
+    term = t.get("term")
+    if w.get("stage") == "pr_rule_running":
+        raise hsk.Fail("%s's PR is in its pr.md turn: stop the whole run instead" % tid)
+    if t.get("status") != "running" and not (t.get("status") == "blocked" and term and hsk.hcio.alive(term)):
+        raise hsk.Fail("%s is %s with no agent to stop" % (tid, t.get("status") or "pending"))
+    ledger.record_run(tf)
+    key = hsk.run_key(tf)
+    # Blocked before the agent ends, so that a wait on it sees it is no longer this task's.
+    hsk.tset(path, tid, status="blocked", term="", owner="", started="")
+    log(key, tid, by="stop", status="blocked", was=t.get("status"), why="stopped")
+    if term and hsk.hcio.alive(term):
+        hsk.hcio.end(term)
+    inbox_clear(key, tid)
+    return {"ok": True, "task": tid, "status": "blocked", "ended": [term] if term else []}
+
+
 def resume(path, tid=None, cfg=None, add_budget=None):
     """Lift the pause, clear the inbox and restart the idle clock; with tid, unblock that task: done after
     the merge (post-merge checks run again), waiting on its PR's current head, or pending with no PR and no
@@ -1324,7 +1433,7 @@ def resume_task(path, tid):
             if w.get(sha_key) == head:
                 w.pop(sha_key)
         for k in ("stage_event", "expect_new_head", "term", "pr_rule_head", "pr_rule_since", "pr_rule_turn",
-                  "pr_rule_nudged", "bot_seen_at", "bot_seen_sha"):
+                  "pr_rule_nudged", "bot_seen_at", "bot_seen_sha", "rule_recheck"):
             w.pop(k, None)
         watch.write_sidecar(tf, t, w)
         hsk.tset(path, tid, status="waiting")

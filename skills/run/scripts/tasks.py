@@ -8,7 +8,10 @@ A task line may also carry `advisor <model>` and `kind <label>`. `lint` reads ea
 (`D0 S0 V1 R0 N0 C0 → haiku:medium · advisor none · budget $0.02`, optional `override: <reason>`) and checks the
 line against the card and the card against a fixed mapping; a missing card only warns.
 
-A task line may carry `verify cmd:<command>` (a check that runs after the PR is merged; `cmd:` only), the
+A task line may carry one `verify` segment, a check that runs after the PR is merged: `verify cmd:<command>`,
+or `verify check:<card> <args>`, a check card from the KB (`profiles.py checks`) with one arg per `params` entry
+(split as a shell would; `lint` warns on an unapproved card while the file is a draft, and errors after).
+A line may also carry the
 valueless flags `carry` and `clear` (force context carry-over or a fresh context at a worker-group hand-over), and `code on|off`: the task's Code Mode choice, which `[workers] code_mode` turns into
 a launch flag ("task": on only for `code on`; true: on unless `code off`; false: never). Runner key `verified` (a time, `set ... verified=now`) records that the check passed;
 `next` lists done tasks with `verify` and no `verified` in `verify_pending` and returns `wait` while any remain.
@@ -20,6 +23,9 @@ commit, 7 to 40 hex characters) record a merge. A recorded `merged` satisfies `n
 `needs T<n>@verified` is met only when T<n> has both `merged` and `verified` recorded; `--merged` never counts as verified.
 pr.toml's `[merge] policy` can only tighten the line's `merge` (`effective_merge`; omitted means never), and
 `after_merge` is main_ci if either says so; `get` shows both as `effective_merge` and `effective_after_merge`.
+A `verify check:` task is capped further, never raised, by its check card's `merge_advice` (`ask` when the card
+or the value cannot be read) and by runner key `trial pass|fail|unknown`, the check's result before the change
+(`pass` and `unknown` cap at `ask`). When a cap lowers the value, `get` adds `effective_merge_reason`.
 `next` stays in `wait` (never `complete`) while an unmerged PR still has a merge or post-merge step ahead, listed
 in `merge_watch` as {id, pr, why}.
 
@@ -42,10 +48,15 @@ The only code that parses or writes task lines. Standard library only, Python 3.
     tasks.py reset   <tasks-file> T<n>
     tasks.py gate    <tasks-file> T<n>
     tasks.py gate-rule <tasks-file> T<n> [--gate-file <path>]
-    tasks.py verify  <tasks-file> T<n>
+    tasks.py verify  <tasks-file> T<n> [--timeout N] [--phase before|after]
     tasks.py cost    <tasks-file> T<n> --result pass|fail|timeout|exit
     tasks.py board   <tasks-file> [--watch] [--interval 2]
     tasks.py stats   [--kind <k>] [--role <role>]
+
+`verify` on a `check:` task runs the card's script with the args and `HSK_VERIFY_PHASE=<phase>`, only when the
+card is approved, passes the card lint and its script still has the approved sha256 (else `result` refused, exit 5).
+Its JSON holds the script's `STEP <n> <name>: pass|fail|unknown` lines as `steps` and no other log text, and each
+run adds a row to <kb>/history.jsonl. `--phase before` (the pre-merge trial, `check:` only) changes no task.
 
 JSON goes to stdout, errors to stderr. Exit codes: 0 ok, 1 usage error or unknown task,
 2 grammar or lint errors, 3 tasks file not approved (next only), 4 git refused (branch, restore, reset),
@@ -64,6 +75,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import statistics
@@ -72,11 +84,17 @@ import sys
 import tempfile
 import time
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(1, os.path.join(HERE, "..", "..", "review", "scripts"))
+
+import profiles  # noqa: E402
+
 SEP = " · "
 # tab: written by runs before 0.4.0 (sub-agents have no tab); kept so those files still parse.
-KEYWORDS = ("needs", "worker", "repo", "tier", "effort", "gate", "status", "attempts", "owner", "pr", "tab", "term", "started", "head", "session", "triage", "advisor", "kind", "verify", "verified", "carry", "clear", "code", "merge", "after_merge", "merged", "merge_sha")
-RUNNER_KEYS = ("status", "attempts", "owner", "pr", "tab", "term", "started", "head", "session", "triage", "verified", "merged", "merge_sha")
+KEYWORDS = ("needs", "worker", "repo", "tier", "effort", "gate", "status", "attempts", "owner", "pr", "tab", "term", "started", "head", "session", "triage", "advisor", "kind", "verify", "verified", "trial", "carry", "clear", "code", "merge", "after_merge", "merged", "merge_sha")
+RUNNER_KEYS = ("status", "attempts", "owner", "pr", "tab", "term", "started", "head", "session", "triage", "verified", "trial", "merged", "merge_sha")
 MERGE_POLICIES = ("never", "ask", "auto")  # strictest wins: min index
+TRIALS = ("pass", "fail", "unknown")  # a check's result before the change
 AFTER_MERGE = ("none", "main_ci")
 TRIAGE_CLASSES = ("brief", "environment", "flaky", "capability")
 STATUSES = ("pending", "running", "waiting", "done", "accepted", "blocked")
@@ -311,6 +329,8 @@ class TasksFile:
         # The live agent of a group is the one the latest earlier member ran on.
         earlier = [x for x in group if x.n < t.n and x.get("term")]
         eff_merge, eff_after = merge_settings(self, t)
+        uncapped = effective_merge(t.get("merge"), pr_toml(self, t)[0]["merge"]["policy"])
+        lowered = {"effective_merge_reason": merge_cap(self, t)[1]} if eff_merge != uncapped else {}
         return {
             "id": t.id,
             "n": t.n,
@@ -352,6 +372,7 @@ class TasksFile:
             "merge": t.get("merge"),
             "after_merge": t.get("after_merge"),
             "effective_merge": eff_merge,
+            **lowered,
             "effective_after_merge": eff_after,
             "merged": t.get("merged") or None,
             "merge_sha": t.get("merge_sha") or None,
@@ -430,19 +451,52 @@ def fail_grammar(tf):
     return 2
 
 
-def effective_merge(task_merge, toml_policy=None):
-    """Who may merge: the task line's `merge` (omitted means never); pr.toml's `[merge] policy` only tightens."""
-    base = task_merge or "never"
-    if toml_policy is None:
-        return base
-    return MERGE_POLICIES[min(MERGE_POLICIES.index(base), MERGE_POLICIES.index(toml_policy))]
+def effective_merge(task_merge, toml_policy=None, cap=None):
+    """Who may merge: the task line's `merge` (omitted means never); pr.toml's `[merge] policy` and the
+    `cap` from merge_cap only tighten it."""
+    policies = [task_merge or "never", toml_policy, cap]
+    return MERGE_POLICIES[min(MERGE_POLICIES.index(p) for p in policies if p is not None)]
+
+
+def card_cap(spec):
+    """(policy, reason) from the card of a `check:<card> <args>`: its merge_advice, or `ask` when that
+    cannot be read. None when the card says auto, which caps nothing."""
+    try:
+        name = shlex.split(spec)[0]
+        if "/" in name or ".." in name:
+            raise ValueError("bad card name %r" % name)
+        card = profiles.read_card(kb_config()[1], name)
+    except (ValueError, IndexError, profiles.Error) as e:
+        return "ask", "cannot read the check card: %s" % e
+    if card is None:
+        return "ask", "check card %s is missing" % name
+    advice = card["merge_advice"]
+    if advice not in MERGE_POLICIES:
+        return "ask", "check card %s has no valid merge_advice" % name
+    return None if advice == "auto" else (advice, "check card %s says %s" % (name, advice))
+
+
+def merge_cap(tf, t):
+    """(policy, reason) the check card and the pre-merge trial cap task t's merge at, or (None, None).
+    Only a `verify check:` task has a cap. An unrecognised trial value counts as unknown."""
+    verify = t.get("verify") or ""
+    if not verify.startswith("check:"):
+        return None, None
+    caps = [card_cap(verify[6:])]
+    trial = t.get("trial")
+    if trial == "pass":
+        caps.append(("ask", "check passes before the change, proves nothing"))
+    elif trial not in (None, "fail"):
+        caps.append(("ask", "cannot evaluate"))
+    caps = [c for c in caps if c]
+    return min(caps, key=lambda c: MERGE_POLICIES.index(c[0])) if caps else (None, None)
 
 
 def merge_settings(tf, t):
     """(effective merge, effective after_merge) for task t: main_ci if the task line or pr.toml says so."""
     merge = pr_toml(tf, t)[0]["merge"]
     after = "main_ci" if "main_ci" in (t.get("after_merge"), merge["after_merge"]) else "none"
-    return effective_merge(t.get("merge"), merge["policy"]), after
+    return effective_merge(t.get("merge"), merge["policy"], merge_cap(tf, t)[0]), after
 
 
 def edge_met(tf, nid, kind, merged=()):
@@ -606,6 +660,8 @@ def cmd_set(tf, tid, pairs):
             check_tiers(value[1:] if value.startswith("+") else value)
         elif key == "triage" and value and value not in TRIAGE_CLASSES:
             raise Usage("bad triage class %r (one of %s)" % (value, ", ".join(TRIAGE_CLASSES)))
+        elif key == "trial" and value and value not in TRIALS:
+            raise Usage("bad trial %r (one of %s)" % (value, ", ".join(TRIALS)))
         elif key == "merge_sha" and value and not OID_RE.match(value):
             raise Usage("merge_sha must be a commit id of 7 to 40 hex characters")
         elif key in ("started", "verified", "merged") and value:
@@ -824,6 +880,35 @@ def plan_review_gate(tf, cards, errors, warnings):
     return False, "skipped: <=2 tasks, 1 repo, D<=1, R<=1, no override or manual gate, lint clean"
 
 
+def kb_config():
+    """(config, KB folder). Raises profiles.Error."""
+    config = profiles.load_config(os.path.expanduser(profiles.DEFAULT_CONFIG))
+    return config, profiles.kb_dir(config)
+
+
+def lint_check(tf, spec, err, warn):
+    """Lint the `<card> <args>` of a `verify check:` segment. Reads the card only; runs nothing."""
+    try:
+        words = shlex.split(spec)
+    except ValueError as e:
+        return err("bad verify args: %s" % e)
+    name, args = words[0], words[1:]
+    if "/" in name or ".." in name:
+        return err("bad card name %r" % name)
+    try:
+        _, kb = kb_config()
+    except profiles.Error as e:
+        return err(str(e))
+    card = profiles.read_card(kb, name)
+    if card is None:
+        return err("card %s is missing (%s)" % (name, os.path.join(kb, "checks", name + ".md")))
+    if len(args) != len(card["params"]):
+        err("card %s takes %d args, got %d" % (name, len(card["params"]), len(args)))
+    if card["status"] != "approved":
+        (warn if tf.status == "draft" else err)(
+            "card %s is %s, not approved" % (name, card["status"] or "without a status"))
+
+
 def lint(tf, plan=False):
     errors = list(tf.errors)
     warnings = []
@@ -839,6 +924,9 @@ def lint(tf, plan=False):
 
         def err(msg):
             errors.append("%s: %s" % (name, msg))
+
+        def warn(msg):
+            warnings.append("%s: %s" % (name, msg))
 
         link = t.link()
         if link is None:
@@ -887,9 +975,14 @@ def lint(tf, plan=False):
                             % t.segments[i])
         verify = t.get("verify")
         if verify is not None:
-            if not verify.startswith("cmd:") or verify == "cmd:":
-                err("bad verify %r (cmd:<command> only)" % verify)
+            if sum(s == "verify" or s.startswith("verify ") for s in t.segments) > 1:
+                err("more than one verify segment")
+            check = verify.startswith("check:") and verify[6:7].strip() != ""
+            if not (check or (verify.startswith("cmd:") and verify != "cmd:")):
+                err("bad verify %r (cmd:<command> or check:<card> <args>)" % verify)
             else:
+                if check:
+                    lint_check(tf, verify[6:], err, warn)
                 i = t.find("verify") + 1
                 if i < len(t.segments):
                     word = t.segments[i].split(" ", 1)[0]
@@ -907,6 +1000,9 @@ def lint(tf, plan=False):
         code = t.get("code")
         if code is not None and code not in ("on", "off"):
             err("bad code %r (on or off)" % code)
+        trial = t.get("trial")
+        if trial is not None and trial not in TRIALS:
+            err("bad trial %r (%s)" % (trial, ", ".join(TRIALS)))
         merge = t.get("merge")
         if merge is not None and merge not in MERGE_POLICIES:
             err("bad merge %r (%s)" % (merge, ", ".join(MERGE_POLICIES)))
@@ -1047,6 +1143,12 @@ def size_card(factors, kind=None):
 def brief_title(text):
     m = re.search(r"^# T\d+:\s*(.+)$", text, re.M)
     return m.group(1).strip() if m else None
+
+
+def brief_summary(text):
+    """The paragraph under a brief's heading (what the task delivers and why), or None."""
+    m = re.search(r"^# T\d+:.*\n\s*\n((?:(?!#|Follow ).*\S.*(?:\n|\Z))+)", text, re.M)
+    return " ".join(m.group(1).split()) if m else None
 
 
 def brief_size(text):
@@ -1675,8 +1777,9 @@ def run_check(tf, t, command, suffix, timeout):
     return run_timed(tf, t, command, suffix, timeout)[:2]
 
 
-def run_timed(tf, t, command, suffix, timeout):
-    """Like `run_check`, and also say whether the timeout fired, which the exit code (124) cannot."""
+def run_timed(tf, t, command, suffix, timeout, env=None):
+    """Like `run_check`, and also say whether the timeout fired, which the exit code (124) cannot.
+    `env` is added to the command's environment."""
     log = os.path.join(os.path.dirname(tf.handoff_path(t)), "%s-%s.log" % (t.id, suffix))
     os.makedirs(os.path.dirname(log), exist_ok=True)
     cwd = task_worktree(tf, t) if suffix == "gate" else None
@@ -1686,7 +1789,8 @@ def run_timed(tf, t, command, suffix, timeout):
     with open(log, "wb") as f:
         # Its own process group, so a timeout also ends what the command started.
         proc = subprocess.Popen(["bash", "-c", command], cwd=cwd, stdin=subprocess.DEVNULL,
-                                stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+                                stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
+                                env=dict(os.environ, **(env or {})))
         timed_out = False
         try:
             code = proc.wait(timeout=timeout)
@@ -1815,6 +1919,7 @@ PR_TOML = {
         "feedback": ("choice", ("humans", "bots", "all", "none"), "humans"),
         "bots": ("nonempty_strings", None, []),
         "cleared_by_push": ("bool", None, None),
+        "assessment_pattern": ("level_pattern", None, None),
     },
     "merge": {
         "policy": ("choice", MERGE_POLICIES, None),
@@ -1909,6 +2014,12 @@ def pr_toml_section(table, spec, where, path):
         elif kind == "nonempty_string":
             ok = isinstance(v, str) and bool(v.strip())
             want = "a non-empty string"
+        elif kind == "level_pattern":
+            try:
+                ok = isinstance(v, str) and "level" in re.compile(v).groupindex
+            except re.error:
+                ok = False
+            want = "a regular expression with a named group `level`, such as \"Risk:\\s*(?P<level>low|medium|high)\""
         else:  # duration
             ok = isinstance(v, str) and bool(DURATION_RE.match(v))
             want = 'a duration such as "15m", "4h" or "1d"'
@@ -1963,17 +2074,80 @@ def verify_result(code, timed_out):
     return "pass" if code == 0 else "fail"
 
 
-def cmd_verify(tf, tid, timeout):
-    """Run a task's post-merge verify command; record `verified` on a pass only."""
+STEP_RE = re.compile(r"^STEP \d+ .+: (pass|fail|unknown)\b")
+
+
+def step_lines(log):
+    with open(log, encoding="utf-8", errors="replace") as f:
+        return [l for l in f.read().split("\n") if STEP_RE.match(l)]
+
+
+def check_command(spec):
+    """(kb, card name, shell command, why) for the `<card> <args>` of a check. `why` says why the card may
+    not run, and then there is no command."""
+    try:
+        words = shlex.split(spec)
+        name, args = words[0], words[1:]
+    except (ValueError, IndexError):
+        raise Usage("bad verify check: %r" % spec)
+    try:
+        config, kb = kb_config()
+        kb = os.path.abspath(kb)  # the script runs in the task's repo
+        card = None if "/" in name or ".." in name else profiles.read_card(kb, name)
+        if card is None:
+            return kb, name, None, "card %s is missing" % name
+        if card["status"] != "approved":
+            return kb, name, None, "card %s is %s, not approved" % (name, card["status"] or "without a status")
+        errors, _, script = profiles.inspect_card(kb, name, profiles.deny_list(config))
+    except profiles.Error as e:
+        raise Usage(str(e))
+    path = os.path.join(kb, "checks", card["run"])
+    if errors:
+        why = "card %s fails lint: %s" % (name, "; ".join(errors))
+    elif len(args) != len(card["params"]):
+        why = "card %s takes %d args, got %d" % (name, len(card["params"]), len(args))
+    elif hashlib.sha256(script).hexdigest() != card["sha256"]:
+        why = "card %s: the script's sha256 is not the approved one; approve the card again" % name
+    elif not os.access(path, os.X_OK):
+        why = "card %s: script %s is not executable" % (name, path)
+    else:
+        return kb, name, " ".join(shlex.quote(w) for w in [path] + args), None
+    return kb, name, None, why
+
+
+def cmd_verify(tf, tid, timeout, phase="after"):
+    """Run a task's verify command or check card; an `after` pass records `verified`, nothing else does."""
     if tf.errors:
         return fail_grammar(tf)
     t = tf.task(tid)
     verify = t.get("verify") or ""
-    if not verify.startswith("cmd:") or verify == "cmd:":
+    card = env = None
+    if verify.startswith("check:"):
+        kb, card, command, why = check_command(verify[6:])
+        if why:
+            print("tasks.py: verify refused for %s: %s" % (tid, why), file=sys.stderr)
+            emit({"result": "refused", "why": why, "passed": False})
+            return 5
+        env = {"HSK_VERIFY_PHASE": phase}
+    elif not verify.startswith("cmd:") or verify == "cmd:":
         raise Usage("%s has no verify segment" % tid)
-    code, log, timed_out = run_timed(tf, t, verify[4:], "verify", timeout)
+    elif phase != "after":
+        raise Usage("%s: --phase before needs a verify check:, not cmd:" % tid)
+    else:
+        command = verify[4:]
+    suffix = "verify" if phase == "after" else "verify-before"
+    code, log, timed_out = run_timed(tf, t, command, suffix, timeout, env)
     result = verify_result(code, timed_out)
     outcome = {"result": result, "timed_out": timed_out, "passed": result == "pass", "exit": code, "log": log}
+    if card:
+        outcome["steps"] = step_lines(log)
+        row = {"card": card, "task": tid, "tasks_file": tf.path, "pr": verify_pr(tf, t), "phase": phase,
+               "result": result, "exit": code, "date": now_utc().strftime(TIME_FMT)}
+        try:
+            profiles.append_history(kb, row)
+        except profiles.Error as e:
+            # The check did run: report its result rather than lose it.
+            print("tasks.py: %s" % e, file=sys.stderr)
     if result != "pass":
         if timed_out:
             what = "unknown for %s (timed out after %ds)" % (tid, timeout)
@@ -1984,6 +2158,9 @@ def cmd_verify(tf, tid, timeout):
         print("tasks.py: verify %s; log: %s" % (what, log), file=sys.stderr)
         emit(outcome)
         return 5
+    if phase != "after":
+        emit(outcome)
+        return 0
     stamp = now_utc().strftime(TIME_FMT)
     t = tf.update(tid, lambda ln: ln.put("verified", stamp))
     out = tf.obj(t)
@@ -2567,6 +2744,8 @@ def main(argv=None):
     s.add_argument("file")
     s.add_argument("id")
     s.add_argument("--timeout", type=int, default=1800)
+    s.add_argument("--phase", choices=("before", "after"), default="after",
+                   help="before: the pre-merge trial of a check card; changes no task")
     s = sub.add_parser("cost", help="append one attempt's token and dollar cost to the ledger")
     s.add_argument("file")
     s.add_argument("id")
@@ -2603,7 +2782,7 @@ def main(argv=None):
         if a.cmd == "gate-rule":
             return cmd_gate_rule(tf, a.id, a.gate_file, a.toml)
         if a.cmd == "verify":
-            return cmd_verify(tf, a.id, a.timeout)
+            return cmd_verify(tf, a.id, a.timeout, a.phase)
         if a.cmd == "reset":
             return cmd_reset(tf, a.id)
         if a.cmd == "cost":

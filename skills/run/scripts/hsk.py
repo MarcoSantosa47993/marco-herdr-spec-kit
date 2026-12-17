@@ -11,6 +11,10 @@ the only reader and writer of the tasks file; hsk imports it. Standard library o
     hsk link <short-name> <prefix>                  tie a draft's short name to its spec prefix
     hsk coordinator [--effort <level>]              the shell line that starts the person's lean coordinator
     hsk mod install                                 link the control-room mod into the Herdr app
+    hsk mod sync                                    the same, silently and only where the app is (a hook)
+    hsk stop <tasks-file> [T<n>]                    stop the run, or one task's agent
+    hsk escalate <tasks-file> T<n>                  end a task's agent and dispatch it one tier up
+    hsk diff <tasks-file> T<n>                      what one task changed; read-only
     hsk watch <tasks-file> [--once]                 poll waiting PRs (no tokens) until an event needs the coordinator
     hsk pr-rule <tasks-file> T<n>                   run the pr.md rule once, in a fresh agent, on a green PR
     hsk fix <tasks-file> T<n> [--yes]               one fix round on a PR whose checks or pr.md turn failed
@@ -159,6 +163,18 @@ def base_argv(cfg, role, model=None, effort=None, round_=None):
     raise Fail("unknown role %r" % role)
 
 
+def allow_kb(cfg, argv):
+    """Let the planner write draft check cards: the KB is outside its folder. --add-dir takes every value
+    up to the next option, so it goes right after the program, never last where it would take the prompt."""
+    try:
+        kb = os.path.abspath(tasks.profiles.kb_dir(cfg.data))
+        os.makedirs(os.path.join(kb, "checks"), exist_ok=True)
+    except (tasks.profiles.Error, OSError) as e:
+        raise kitconfig.ConfigError("[kb] dir: %s" % e)
+    at = adapters.program_index(argv) + 1
+    argv[at:at] = ["--add-dir", kb]
+
+
 def make_argv(cfg, role, key, prompt, model=None, effort=None, round_=None, task=None, drafts=None,
               settings=None, session=None, register=True, env_extra=None, resume=None, code_mode=False):
     """Build an agent's argv and register its session. Returns a dict with argv, session, program."""
@@ -193,6 +209,8 @@ def make_argv(cfg, role, key, prompt, model=None, effort=None, round_=None, task
                                     extra_args=extra, code_mode=code_mode)
     except adapters.AdapterError as e:
         raise kitconfig.ConfigError(str(e))
+    if role == "planner" and prog == "claude":
+        allow_kb(cfg, argv)
     model_used = info.get("model")
     if register and not resume:
         ledger.open_window(key)
@@ -220,12 +238,15 @@ def cmd_argv(a, cfg):
     return 0
 
 
-def coordinator_argv(cfg, effort="low"):
-    """The argv of the person's coordinator session: the haiku tier's model, low effort and the
+def coordinator_argv(cfg, effort=None):
+    """The argv of the person's coordinator session: [coordinator] model and effort (else the haiku
+    tier's model and low; `effort` beats both) and the
     coordinator's lean start ([lean.coordinator] overrides it), built by the agents' own code so the
     two cannot drift. Never --disable-slash-commands: the person types the kit's skills there."""
     lean = cfg.lean(kitconfig.COORDINATOR)
-    base = ["claude", "--model", cfg.tier_model("haiku")]
+    model, configured = cfg.role_model(kitconfig.COORDINATOR)
+    effort = effort or configured
+    base = ["claude", "--model", model or cfg.tier_model("haiku")]
     try:
         argv, _ = adapters.build(base, kitconfig.COORDINATOR, None, effort=effort, lean=lean,
                                  # It waits on agents for long stretches: an hour on every login.
@@ -255,9 +276,10 @@ def install_mod():
     changed = not linked or os.readlink(link) != target
     if changed:
         os.makedirs(os.path.dirname(link), exist_ok=True)
-        if linked:
-            os.remove(link)
-        os.symlink(target, link)
+        # Made beside it and renamed over it, so two sessions starting at once cannot collide.
+        tmp = "%s.%d" % (link, os.getpid())
+        os.symlink(target, tmp)
+        os.replace(tmp, link)
     kit_json = os.path.join(home, "data", MOD, "kit.json")
     text = json.dumps({"python": sys.executable, "hsk": HSK}, separators=(",", ":"))
     try:
@@ -278,6 +300,17 @@ def cmd_mod_install(a, cfg):
     except OSError as e:
         raise Fail("cannot install the mod: %s" % e)
     out({"ok": True, "changed": changed, "link": link, "target": target})
+    return 0
+
+
+def cmd_mod_sync(a, cfg):
+    """Install or update the control room where the Herdr app is, for the plugin's session-start hook:
+    silent, idempotent and never a failure. A machine without the app is left alone."""
+    if os.path.isdir(mod_paths()[0]):
+        try:
+            install_mod()
+        except (Fail, OSError):
+            pass
     return 0
 
 
@@ -925,6 +958,12 @@ def cmd_wait(a, cfg):
     r = hcio.wait_report(term, deadline, w.get("turn", 0), report, nudge, wait_check(a.file, tf, t, cfg),
                          busy_key=o.get("session"))
     ev = r["event"]
+    if ev in ("exited", "silent", "timeout"):
+        now = tasks.TasksFile(a.file)
+        if now.obj(now.task(a.id))["term"] != term:
+            # The person stopped or escalated the task meanwhile: this wait's agent is no longer its.
+            out({"event": "stale", "task": a.id})
+            return 0
     if ev == "blocked":
         r = blocked(a.file, a.id, r["why"])
     elif ev == "dialog" and r.get("kind") != "permission":
@@ -1096,7 +1135,8 @@ def escalate(path, tid, cfg, cls, triage_path):
                        next_tier=tasks.TIERS[tasks.TIERS.index(tier) + 1])
     handoffs = os.path.dirname(o["handoff"])
     tail = os.path.join(handoffs, "%s-gate.tail.log" % tid)
-    ctx = ["Retry after triage (%s): %s." % (cls, triage_path)]
+    ctx = ["Retry after triage (%s): %s." % (cls, triage_path) if triage_path
+           else "Retry one tier up: the person asked for it."]
     if os.path.exists(tail):
         ctx.append("Last gate output: %s." % tail)
     if o["handoff_exists"]:
@@ -1119,6 +1159,35 @@ def escalate(path, tid, cfg, cls, triage_path):
     if res.get("event") == "started":
         res["event"] = "escalated"
     return res
+
+
+def cmd_escalate(a, cfg):
+    """The person's own tier-up, without triage: end the agent, reset and dispatch one tier up."""
+    tf, t = load(a.file, a.id)
+    ledger.record_run(tf)
+    tk = tokens(t)
+    if os.path.exists(driver.pause_path(tf)):
+        raise Fail("the run is paused: resume it first")
+    if t.get("status") not in ("running", "blocked"):
+        raise Fail("%s is %s; only a running or blocked task is escalated" % (a.id, t.get("status") or "pending"))
+    if t.get("pr") or driver.fixing(tf, t):
+        raise Fail("%s has a PR: it is never reset, so it is not escalated" % a.id)
+    if not tk:
+        raise Fail("%s never started; retry it instead" % a.id)
+    if tk[-1][0] == "opus":
+        raise Fail("%s is already on opus, the top tier" % a.id)
+    ev = driver.budget_gate(a.file, cfg)
+    if ev:
+        out(dict(ev, task=a.id))
+        return 0
+    term = t.get("term")
+    # Before the agent ends, so that a wait on it sees it is no longer this task's.
+    tset(a.file, a.id, status="blocked", term="", owner="", started="")
+    if term:
+        hcio.end(term)
+    driver.inbox_clear(run_key(tf), a.id)
+    out(escalate(a.file, a.id, cfg, "asked", None))
+    return 0
 
 
 def cmd_settle(a, cfg):
@@ -1180,13 +1249,18 @@ def cmd_watch(a, cfg):
     return watch.Watch(a.file, cfg).run(once=a.once)
 
 
+def cmd_on_ready(a, cfg):
+    out(watch.Watch(a.file, cfg).on_demand_ready(a.id))
+    return 0
+
+
 def cmd_pr_rule(a, cfg):
     out(driver.pr_rule(a.file, a.id, cfg))
     return 0
 
 
 def cmd_fix(a, cfg):
-    ev = driver.fix(a.file, a.id, cfg, yes=a.yes)
+    ev = driver.fix(a.file, a.id, cfg, yes=a.yes, note=a.note)
     if a.yes:
         driver.inbox_clear(run_key(tasks.TasksFile(a.file)), a.id)
     out(ev)
@@ -1209,6 +1283,12 @@ def cmd_report(a, cfg):
     return 0
 
 
+def cmd_diff(a, cfg):
+    tf, _ = load(a.file, a.id)
+    out(report.diff(tf, a.id))
+    return 0
+
+
 def cmd_runs(a, cfg):
     out(report.runs(cfg))
     return 0
@@ -1225,7 +1305,7 @@ def cmd_pause(a, cfg):
 
 
 def cmd_stop(a, cfg):
-    out(driver.stop(a.file))
+    out(driver.stop_task(a.file, a.id) if a.id else driver.stop(a.file))
     return 0
 
 
@@ -1244,17 +1324,19 @@ def cmd_triage(a, cfg):
 
 
 def cmd_answer(a, cfg):
-    """The person's answer to a blocked worker, word for word; the task runs again."""
+    """The person's answer to a worker, word for word; the task runs again. With no live agent, the
+    task's saved session is resumed with the words as its next message."""
     tf, t = load(a.file, a.id)
     ledger.record_run(tf)
     o = tf.obj(t)
-    if not o["term"] or not hcio.alive(o["term"]):
-        raise Fail("%s has no live agent; set it pending and dispatch again" % a.id)
     words = sys.stdin.read()
     if words.endswith("\n"):
         words = words[:-1]
     if not words.strip():
         raise Fail("no words on stdin")
+    if not o["term"] or not hcio.alive(o["term"]):
+        out(answer_resume(a.file, tf, t, o, cfg, words))
+        return 0
     since_ts = time.time()
     turn = hcio.send(o["term"], words)
     tset(a.file, a.id, status="running")
@@ -1264,6 +1346,65 @@ def cmd_answer(a, cfg):
     save_wait(tf, t, kind="report", turn=turn, since_ts=since_ts)
     out({"ok": True, "task": a.id, "sent": len(words), "next": "python3 %s wait %s %s" % (HSK, o["tasks"], a.id)})
     return 0
+
+
+def answer_resume(path, tf, t, o, cfg, words):
+    """Resume the task's saved session (the last of its /clear chain) with the person's words. Never sets
+    the task pending. On a task with a PR the turn runs as an answer round: settle hands the PR back to
+    hsk watch (a push is followed like a fix push; a reply alone puts the PR back where it was)."""
+    session = t.get("session")
+    latest = tasks.session_chain(session)[-1] if session else None
+    if not latest or not tasks.find_transcript(latest):
+        raise Fail("%s has no live agent and no saved session to resume" % t.id)
+    if t.get("merged"):
+        raise Fail("%s is merged; there is no worker to answer" % t.id)
+    pr = t.get("pr")
+    repo = tf.repo_abs(t.get("repo"))
+    if any(x.id != t.id and x.get("status") == "running" and tf.repo_abs(x.get("repo")) == repo for x in tf.tasks()):
+        raise Fail("another task runs in %s's repo; answer once it settles" % t.id)
+    try:
+        call_tasks(tasks.cmd_branch, tf, t.id, "")
+    except tasks.Refused as e:
+        raise Fail("git refused the branch: %s" % e)
+    key = run_key(tf)
+    w = None
+    if pr:
+        w = watch.read_sidecar(tf, t)
+        # The head when the answer went in: settle tells a push from a reply against it.
+        w["answer_round"] = {"stage": w.get("stage"), "status": t.get("status"),
+                             "head": driver.snapshot(pr).get("head_sha")}
+        w["stage"] = "fixing"
+        watch.write_sidecar(tf, t, w)
+    tf, t = load(path, t.id)
+    o = tf.obj(t)
+    tk = tokens(t)
+    tier, _, effort = tk[-1] if tk else (o["worker_tier"], "", o["effort"] or "")
+    advisor = o.get("attempt_advisor") or o["advisor"]
+    r = launch(path, tf, t, o, cfg, tier, effort or None, advisor, words, resume=latest,
+               code_mode=session_code_mode(key, session))
+
+    def undo():
+        if w is not None:
+            now = watch.read_sidecar(tf, t)
+            back = now.pop("answer_round", None) or {}
+            if back.get("stage"):
+                now["stage"] = back["stage"]
+            else:
+                now.pop("stage", None)
+            watch.write_sidecar(tf, t, now)
+    if r[0] == "event":
+        undo()
+        return r[1]
+    if r[0] == "no-start":
+        undo()
+        raise Fail("%s's saved session %s did not resume (%s)" % (t.id, latest, r[1]))
+    _, term, new_session, start, start_ts, res, info = r
+    tset(path, t.id, status="running", owner=owner(), term=term, tab="", session=new_session or session)
+    driver.inbox_clear(key, t.id)
+    log_task(tf, "answered", t.id, "answer", resumed=latest)
+    save_wait(tf, t, kind="report", turn=0, since_ts=start_ts)
+    return {"ok": True, "task": t.id, "sent": len(words), "resumed": latest, "term": term,
+            "next": "python3 %s wait %s %s" % (HSK, o["tasks"], t.id)}
 
 
 def cmd_end(a, cfg):
@@ -1439,6 +1580,10 @@ def cmd_agent_start(a, cfg):
         # An override given at spec time: the approved spec keeps it for the plan phase.
         spec_model, spec_effort = spec_override(os.path.join(folder, "specs", "%s-spec.md" % key), a.role)
         model, effort = model or spec_model, effort or spec_effort
+    if a.role == "spec":
+        # The interview's first question recommends this effort, and the level then sets its depth
+        # (agent.md, Effort). Same precedence as base_argv: --effort, the brief, then config.
+        prompt += " Launch effort: %s." % (a.effort or effort or cfg.role_model("spec")[1])
     r = make_argv(cfg, a.role, key, prompt, model=a.model or model, effort=a.effort or effort, drafts=drafts)
     mode = "tab" if cfg.agent_tabs() else "hc"
     # No exit notes: hsk waits on it and ends it itself (probe 2).
@@ -1567,6 +1712,35 @@ def set_status(path, value):
     raise Fail("%s has no status line" % path)
 
 
+def check_cards(tasks_file):
+    """Fail, listing each one, when a `verify check:` task names a card that is not approved: such a task
+    could never verify."""
+    tf = tasks.TasksFile(tasks_file)
+    bad = []
+    for t in tf.lines:
+        verify = t.get("verify") or ""
+        if t.id is None or not verify.startswith("check:"):
+            continue
+        try:
+            name = shlex.split(verify[6:])[0]
+        except (ValueError, IndexError):
+            bad.append("%s: bad verify check %r" % (t.id, verify[6:]))
+            continue
+        if "/" in name or ".." in name:
+            bad.append("%s: bad card name %r" % (t.id, name))
+            continue
+        try:
+            card = tasks.profiles.read_card(tasks.kb_config()[1], name)
+        except tasks.profiles.Error as e:
+            raise Fail(str(e))
+        if card is None:
+            bad.append("%s: card %s is missing" % (t.id, name))
+        elif card["status"] != "approved":
+            bad.append("%s: card %s is %s" % (t.id, name, card["status"] or "without a status"))
+    if bad:
+        raise Fail("nothing approved; %s" % "; ".join(bad))
+
+
 def cmd_approve(a, cfg):
     path = os.path.abspath(a.path)
     name = os.path.basename(path)
@@ -1580,6 +1754,8 @@ def cmd_approve(a, cfg):
             raise Fail("%s is not plans/<prefix>-plan.md" % path)
         prefix = name[:-len("-plan.md")]
         files = [path] + ([os.path.join(os.path.dirname(path), prefix + "-tasks.md")] if a.tasks else [])
+        if a.tasks:
+            check_cards(files[1])
     for f in files:
         set_status(f, "approved")
     ended = None
@@ -1868,8 +2044,8 @@ def parser():
     s.set_defaults(fn=cmd_argv)
 
     s = sub.add_parser("coordinator", help="print the shell line that starts your lean coordinator session")
-    s.add_argument("--effort", choices=kitconfig.EFFORTS, default="low",
-                   help="default low; use medium if it starts misrouting")
+    s.add_argument("--effort", choices=kitconfig.EFFORTS, default=None,
+                   help="default [coordinator] effort, else low; use medium if it starts misrouting")
     s.set_defaults(fn=cmd_coordinator)
 
     s = sub.add_parser("cost", help="what a run, or a coordinator session, cost by role")
@@ -1889,6 +2065,8 @@ def parser():
     msub = md.add_subparsers(dest="mod_cmd")
     s = msub.add_parser("install", help="link it into ~/.config/herdr-app/mods and record where hsk is")
     s.set_defaults(fn=cmd_mod_install)
+    s = msub.add_parser("sync", help="install or update it, silently, only where the Herdr app is (the hook)")
+    s.set_defaults(fn=cmd_mod_sync)
 
     # Phase agents, coordinator side.
     ag = sub.add_parser("agent", help="start, wait on, reply to and end the spec agent, planner or idea agent")
@@ -1995,6 +2173,10 @@ def parser():
     s.add_argument("file")
     s.add_argument("--once", action="store_true", help="poll each PR once, then print an event or pending")
     s.set_defaults(fn=cmd_watch)
+    s = sub.add_parser("on-ready", help="run [hooks] on_ready now on a task's PR, even if it already ran")
+    s.add_argument("file")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_on_ready)
     s = sub.add_parser("report", help="the whole run as one JSON line: groups, tasks, costs and events; read-only")
     s.add_argument("file")
     s.set_defaults(fn=cmd_report)
@@ -2005,10 +2187,21 @@ def parser():
     s.add_argument("file")
     s.set_defaults(fn=cmd_tick)
     for name, fn, h in (("pause", cmd_pause, "pause the run: tick and drive do nothing until resume"),
-                        ("stop", cmd_stop, "pause, end the run's live agents, block running tasks, restore branches")):
+                        ("stop", cmd_stop, "pause, end the run's live agents, block running tasks, restore "
+                                           "branches; with a task ID, end only that task's agent and block it")):
         s = sub.add_parser(name, help=h)
         s.add_argument("file")
+        if name == "stop":
+            s.add_argument("id", nargs="?")
         s.set_defaults(fn=fn)
+    s = sub.add_parser("escalate", help="on the person's word: end a task's agent, reset and dispatch a tier up")
+    s.add_argument("file")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_escalate)
+    s = sub.add_parser("diff", help="what one task changed, as one JSON line; read-only (report.py)")
+    s.add_argument("file")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_diff)
     s = sub.add_parser("resume", help="lift the pause; with a task ID, unblock it: done after a merge, waiting on "
                                       "an open PR, pending only with no PR")
     s.add_argument("file")
@@ -2025,13 +2218,14 @@ def parser():
     s.add_argument("id")
     s.add_argument("--yes", action="store_true",
                    help="the person said yes: push to an approved PR, or grant one round past the cap")
+    s.add_argument("--note", help="the person's words for the round, passed into its prompt unedited")
     s.set_defaults(fn=cmd_fix)
     s = sub.add_parser("merge", help="merge a ready PR (or enqueue it) after re-checking it on the forge")
     s.add_argument("file")
     s.add_argument("id")
     s.add_argument("--yes", action="store_true", help="the person said yes to merging a PR whose policy is ask")
     s.set_defaults(fn=cmd_merge)
-    s = sub.add_parser("answer", help="send the person's answer (stdin) to a blocked task's agent; it runs again")
+    s = sub.add_parser("answer", help="send the person's answer (stdin) to a task's agent, or resume its saved session; it runs again")
     s.add_argument("file")
     s.add_argument("id")
     s.set_defaults(fn=cmd_answer)

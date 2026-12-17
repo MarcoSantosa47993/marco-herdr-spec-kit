@@ -41,16 +41,19 @@ Each pass starts with `tasks next <file>`. Act on `state`:
 - `blocked`: tell the person which task and why (the handoff's Status line and reason). If the
   handoff says `Push approval: pending`, ask specifically whether to push the named commit to the
   named branch (and, for the first PR push, open the PR). A clear yes is required for this one push;
-  never infer it from approval of the plan, task, merge policy or an earlier push. If the handoff says
-  `Push approval: declined`, do not ask again unless the person brings it up. If they say no, relay
-  their words and do not push. For any blocked task with a `term`, pipe their words unedited to
-  `hsk answer <file> T<n>` and start `hsk wait`; if it has none (a trust block), `tasks set <file>
-  T<n> status=pending` and loop.
+  never infer it from approval of the plan, task, merge policy, an earlier push, a `Retry T<n>.` or a
+  fix note. If the handoff says `Push approval: declined`, do not ask again unless the person brings it
+  up. If they say no, relay their words and do not push. Stop. When they answer any blocked task: if it
+  has a `term` or a `session`, pipe their words unedited to `hsk answer <file> T<n>` and start `hsk wait`
+  (with no live agent it resumes the saved session); if it has neither (a trust block),
+  `tasks set <file> T<n> status=pending` and loop.
 - `wait`: for each `verify_pending` entry whose task has `merged` (`tasks get <file> T<n>`; on
   `pr: null`, ask the person), run `tasks verify <file> T<n>` in the background. Exit 5 (`result`
   `fail`, or `unknown`: exit 75 or a timeout, never a pass): `tasks set <file> T<n> status=blocked`,
   tell the person which `result` it was and the log path, never read the log. When they say it
-  is fixed, `tasks verify` again; on a pass, `status=done`. After any verify passes, run `tasks next`
+  is fixed, `tasks verify` again; on a pass, `status=done`. A `result` of `refused` (exit 5, with a `why`:
+  the check card may not run) is handled like `fail`: set `status=blocked` and tell the person
+  "verify refused: <why>". Never report any non-zero exit as a pass. After any verify passes, run `tasks next`
   again, so a held dependent is dispatched: `wait` also holds `@verified` dependents until the
   predecessor's verify passes (this wait and the `unknown` result are untested with the Cursor `agent`
   and `codex` adapters; only the `claude` row is verified). Otherwise start `hsk watch <file>` in the background and end your turn
@@ -71,16 +74,30 @@ per event. Never add `sleep`, a loop or a second wait.
 | dispatch | `trust` | tell the person its `say` line. Stop. |
 | any | `dialog` | see Dialogs |
 | wait | `done` | `hsk settle <file> T<n>` |
-| wait | `blocked` | tell the person `why`. Stop. |
+| wait | `blocked` | tell the person `why`. If it says `Push approval: pending`, ask for explicit approval as described above. Stop. |
 | wait | `over_budget` | tell the person its `say` line, start `hsk wait` again |
 | wait | `failed` | run its `next` command |
+| wait | `stale` | the person stopped or escalated that task meanwhile: nothing to do, end your turn |
 | settle, triage | `pass` | loop |
 | settle | `retry` | start `hsk wait` |
-| settle, triage | `escalated` | tell the person the class and what `reset` did (`backup`, `untracked`, or `reason`), start `hsk wait` |
+| settle, triage, escalate | `escalated` | tell the person the class and what `reset` did (`backup`, `untracked`, or `reason`), start `hsk wait` |
 | settle, triage, pr-rule, fix, watch | `blocked` | tell the person `why` (and `say`, `class`, `triage` path). If the handoff says `Push approval: pending`, ask for explicit approval as described above; if declined, stop without asking again. |
 | settle | `waiting` | a `pr` gate (it has `pr`), or a fix round that pushed: loop. Otherwise tell the person `why`; for a manual gate, when they confirm it passed, `hsk settle <file> T<n> --gate-result pass`. |
 
 Run `hsk settle` and `hsk triage` in the background too: they run the gate or the triage agent.
+
+## Task sentences
+
+The control room's buttons type these. They are the person's word, so act on them without asking again.
+`T<n>` is a task of this run.
+
+| They say | Do |
+|---|---|
+| `Retry T<n>.` | `hsk resume <file> T<n>`, then loop |
+| `Stop T<n>.` | `hsk stop <file> T<n>`: ends that task's agent and blocks it. Say so, and leave it blocked until they ask |
+| `Escalate T<n>.` | `hsk escalate <file> T<n>`, then act on its event |
+
+A refusal exits non-zero: tell the person its line and stop.
 
 ## PRs
 
@@ -90,9 +107,17 @@ and returns one event. A fix worker also commits locally and blocks for a fresh 
 each fix push. Start `hsk watch`, `hsk pr-rule` and `hsk fix` with the background option and end your
 turn.
 
+Once a task has a PR, keep a watch running: whenever you end your turn on a question or a "Stop" below,
+also start `hsk watch` in the background, so other PRs and outside merges are still seen. "Stop" means
+stop acting on that task. Only `none` and the end of the run need no watch.
+
+When the person asks to run the on_ready actions (assign reviewers, post to chat): `hsk on-ready <file>
+T<n>`, then tell them its `say` line.
+
 | `event` | Do |
 |---|---|
-| `checks_passed`, `merged`, `fix_pushed`, `enqueued`, `merge_requested`, `main_passed` | loop |
+| `checks_passed`, `merged`, `fix_pushed`, `enqueued`, `merge_requested`, `main_passed` | if it has a `say` line, tell the person. Loop |
+| `already_watching` | a watch is running and will wake you: end your turn |
 | `ready` | see Merging |
 | `dequeued` | the merge queue dropped the PR: tell the person the task and PR. Stop. Do not `hsk fix` it |
 | `main_failed` | the merge commit's CI failed: tell the person the task and the `failed` checks. Stop |
@@ -101,17 +126,30 @@ turn.
 | `checks_failed`, `pr_rule_failed`, `feedback_found` | `hsk fix <file> T<n>`; the worker stops at its local commit and the blocked flow above obtains approval before it pushes |
 | `repo_busy` | loop: `hsk watch` brings the task back when its repo is free |
 | `ask` (`push_clears_approval`) | tell the person its `say` line. Only on their explicit yes, `hsk fix <file> T<n> --yes` |
+| `bot_assessed` | the review bot's risk rating on this head (`level`: `low`, `medium`, `high` or `unknown`): tell the person its `say` line word for word, then loop. A `medium` or `high` comes back as `feedback_found` |
+| `awaiting_approval` | the PR is green and clean and waits for an approving review: tell the person its `say` line word for word, then loop |
+| `on_ready_failed` | `[hooks] on_ready` failed on this head: tell the person its `say` line word for word, then loop |
 | `no_checks`, `bot_timeout`, `closed`, `head_moved`, `conflict`, `blocked` | tell the person its `say` line (or `why` and PR). Stop |
 | `none` | nothing is left to watch: tell the person what is waiting. Stop. Do not loop |
 
 `hsk fix` returns `started`: a fix round is a normal worker, so `hsk wait`, then `hsk settle`. A
 `blocked` with `why: fix_round_cap` is like `ask`: tell the person, and run `--yes` only on their yes.
-A failed fix round blocks; it never retries, triages or escalates.
+A failed fix round blocks; it never retries, triages or escalates. A round after `pr_rule_failed` that
+pushed nothing (it edited the PR's description, say) settles as `waiting`: `hsk watch` then says
+`pr_rule_ready` and the rule decides. A pass is `checks_passed`; a fail blocks with the rule's reason. A
+round after `feedback_found` that only replied on the PR settles as `waiting` too: loop.
+
+When the person has words for a PR task's worker (an answer to its question, or what the next fix should
+do), never set the task `pending` and never start another agent for it. With a fix round due, pass them
+unedited as `hsk fix <file> T<n> --note "<words>"`. Otherwise pipe them to `hsk answer <file> T<n>`: it
+resumes the worker's saved session with them, then `hsk wait` and `hsk settle` as for a fix round. Neither
+is push approval: a worker that commits in such a round blocks for a fresh yes before it pushes.
 
 ## Merging
 
 `ready` means the PR is green and approved as `pr.toml` asks. Act on its `effective_merge`; never work it
-out yourself:
+out yourself. When the event has `merge_reason`, the check card or its pre-merge trial lowered the merge:
+tell the person why.
 
 - `auto`: `hsk merge <file> T<n>`.
 - `ask`: tell the person the PR is ready and ask whether to merge it. Only on their explicit yes,

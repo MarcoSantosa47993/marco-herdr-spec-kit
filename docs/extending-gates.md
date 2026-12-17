@@ -60,7 +60,7 @@ missing file is reported as missing, never replaced by a weaker rule.
    `pr_rule_ready`. With no `pr.md`, the task is done.
 3. `hsk pr-rule <tasks-file> T<n>` checks out the task's branch, starts one fresh agent and sends it
    the rule, with every `{pr}` replaced by the URL. The message tells it the checks are already
-   green, and not to wait, poll, comment or merge. While it runs, the task is `running`, so nothing
+   green, and not to wait, poll, comment, push or merge. While it runs, the task is `running`, so nothing
    else uses that repo.
 4. The agent answers once with `hsk finish <tasks> T<n> --gate pass|fail`, the reason on stdin.
    `hsk pr-rule` then ends the agent and puts the repo back on its branch.
@@ -71,7 +71,7 @@ What `hsk pr-rule` prints:
 |---|---|---|
 | `checks_passed` | the rule passed | `done` |
 | `pr_rule_failed` | the rule failed, timed out or the agent exited, with nothing pushed | `waiting`, stage `fix_needed` |
-| `fix_pushed` | the agent pushed a commit | `waiting`; `hsk watch` follows the new commit's checks |
+| `fix_pushed` | the PR's head moved during the turn (the agent is told never to push) | `waiting`; `hsk watch` follows the new commit's checks |
 | `repo_busy` | another task is running in the same repo | unchanged; `hsk watch` offers it again later |
 | `merged` | the PR was merged during the turn | `done` |
 | `blocked` | the PR is not on the task's branch (an adopted or fork PR) | `blocked`; you handle it |

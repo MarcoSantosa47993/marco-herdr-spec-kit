@@ -18,7 +18,8 @@ As a Claude Code plugin:
 /plugin install herdr-spec-kit --marketplace MarcoSantosa47993/marco-herdr-spec-kit
 ```
 
-Then run `python3 <plugin>/skills/run/scripts/hsk.py mod install` to add the control room to Herdr.
+Where the Herdr app is, the plugin's `SessionStart` hook installs the control room and keeps it at the
+plugin's version.
 
 The skills are namespaced by the plugin: `/herdr-spec-kit:interview`, `:spec`, `:review`, `:plan`,
 `:run`, `:build`, `:idea-refine` and `:config`. They refer to each other by short name (`plan`); Claude resolves them. The runner needs Herdr Core
@@ -43,7 +44,8 @@ CLAUDE_CODE_PROMPT_CACHE_TTL=1h ENABLE_CLAUDEAI_MCP_SERVERS=false claude --tools
 ```
 
 That is about 13k tokens per request instead of 41–55k for `claude --model haiku`, and low effort whatever
-you saved for Haiku. `[lean.coordinator]` changes it (see [docs/run.md](docs/run.md)).
+you saved for that model. `[coordinator] model` and `effort` in your config pick another (for example
+`sonnet` at `low`), and `[lean.coordinator]` changes the rest (see [docs/run.md](docs/run.md)).
 
 After you change the skills, reinstall the plugin or bump its version first.
 
@@ -51,8 +53,8 @@ After you change the skills, reinstall the plugin or bump its version first.
 
 | Step | Skill | What it does |
 |---|---|---|
-| 1 | `interview` | The front door: hands your ask to `spec`, whose spec agent asks you one question at a time, through your own session, until the intent is clear. |
-| 1 | `spec` | Dispatches one spec agent (model and effort from `[spec]` in your config, default Opus at medium; [override it](#per-workflow-overrides) with `/herdr-spec-kit:spec effort=low`) that interviews you, then writes and reviews the spec (at most two rounds, optionally a different reviewer model each). An override given here is stored in the spec's frontmatter for `plan`. The coordinator relays its questions, your answers and its result word for word, and gets your approval. |
+| 1 | `interview` | The front door: hands your ask to `spec`, whose spec agent first asks how deep to go, then asks one question at a time or in rounds by that level, through your own session, until the intent is clear. |
+| 1 | `spec` | Dispatches one spec agent (model and effort from `[spec]` in your config, default Opus at medium; [override it](#per-workflow-overrides) with `/herdr-spec-kit:spec effort=low`) that first asks how deep to interview you (`low`, `medium`, `high`, `xhigh` or `max`), interviews you at that level, then writes and reviews the spec (at most two rounds, optionally a different reviewer model each). An override given here is stored in the spec's frontmatter for `plan`. The coordinator relays its questions, your answers and its result word for word, and gets your approval. |
 | 1 | `review` | Fresh-context spec review, or plan review in plan mode (round 1 also checks each task's tier is right sized). Blockers and suggestions; never edits. |
 | 2 | `plan` | Writes a thin plan (task index and spec coverage), the tasks file (repo, tier, gate, needs per task) and one stand-alone brief per task that carries the detail. Lints the tasks file with `tasks.py lint --plan`, has a fresh reviewer check the plan when `review_required` is `true` (skipping the cold reviewer on simple 1–2 task single-repo `D<=1, R<=1` lint-clean plans) and sets `status: approved` only on your explicit yes. Dispatches one planner agent in its own Herdr tab, which reads the code read-only (and, when gates need a build, records a test baseline built outside the repo), writes the files and starts the reviewer when needed; the coordinator relays the result and gets your approval. Before writing the tasks file, the planner asks you once who may merge each PR. Takes a [per-workflow override](#per-workflow-overrides), such as `/herdr-spec-kit:plan planner=sonnet:low`. Dispatches no task. |
 | 3 | `run` | The coordinator. Runs each task as an ephemeral sub-agent of itself (recorded as the task's owner) and checks its gate. On a failed gate it resumes the same agent's session one effort level up (`claude --resume --effort`), then has a read-only triage agent classify the failure; only a `capability` failure moves up a tier (at most 3 worker attempts). Reads and writes the tasks file only through `skills/run/scripts/tasks.py`, and checks each repo is trusted by Claude Code before the first dispatch. |
@@ -113,6 +115,9 @@ only), `config.toml`, the kit default. An invalid string starts no agent. A mist
 pair (`planner=lwo`) reads as a model name, so it fails only when the agent starts. Reviewers, workers,
 triage and every other config key cannot be overridden this way.
 
+The spec agent's effort is also the recommended answer to its first question, how deep to interview. You pick the
+level there, and choosing one does not change the agent's thinking effort.
+
 A second local file, `~/.config/herdr-spec-kit/gates/pr.toml`, is the PR policy the scripts read with no
 agent: which checks count, fix rounds, approval, how to merge, whether to wait for the merge commit's CI,
 and how long each wait may take. Every key and its default is in [examples/gates/pr.toml](examples/gates/pr.toml).
@@ -131,6 +136,12 @@ which then wait until the PR has merged and the check has passed. When the run w
 each such PR, runs `tasks.py verify` once merged, and records `verified`. A failing check blocks the task and
 names its log; nothing is rolled back. A check that exits 75 or times out is recorded as unknown: it blocks the
 same way and is never a pass. The run is not complete until every `verify` has passed.
+
+A task line may instead carry `verify check:<card> <args>`: a check card, which is a reusable check (its
+steps and a script) kept in your own KB folder. The planner proposes a matching card, or asks how to verify
+the task live and writes a draft. A card runs only after you approve it by name. When the PR is first ready,
+the run tries the check once before the merge. A check that already passes, or cannot be evaluated, lowers
+the merge to `ask`. A card's own `merge_advice` can lower it too. See [docs/run.md](docs/run.md#check-cards).
 
 ### The hsk command
 
@@ -161,18 +172,22 @@ to the configured argv as it is.
 
 ## Control room
 
-A Herdr tab that shows one run live:
+A near full-screen dialog in Herdr that shows one run live:
 
 - **The graph:** a box per task, left to right by its `needs`, framed by worker group.
 - **The needs-you bar:** what waits on you: a PR to merge, checks to fix, a blocked task's question, a paused
   run, an agent at a permission dialog.
-- **Peek:** click a task with a live agent to see it over the tab.
+- **Shells:** click a task with a live agent to open its terminal and type in it; a header button does the same
+  for the coordinator.
+- **Actions:** retry, stop or escalate a task.
+- **Reading:** a task's brief, handoff and diff, and the run's spec.
 - **Attempt trails:** one chip per attempt (tier and effort, result, cost, triage class); hover for its start
   time and duration.
 - **Ticker:** the run's last events, newest first.
 
-Install it once with `python3 <plugin>/skills/run/scripts/hsk.py mod install`, then open it with
-`herdr-app do tab.new '{"mod":"herdr-spec-kit-control-room"}'`. It only reads `hsk runs` and `hsk report`.
+It installs itself when a Claude Code session starts (`hsk mod install` does it by hand). Open it with
+`herdr-app do mod.open '{"name":"herdr-spec-kit-control-room"}'`, a dialog over your work; a toast tells you
+when a run needs you. It only reads the run.
 Every action on a run is one sentence typed into the coordinator's terminal, so it needs a running
 coordinator. More in [docs/run.md](docs/run.md#control-room).
 
@@ -201,6 +216,10 @@ The `pr` gate rule is a separate local file, `~/.config/herdr-spec-kit/gates/pr.
 
 The config skill can change one key directly: `/herdr-spec-kit:config timeout_minutes = 120` sets
 `gates.pr.timeout_minutes`, and `/herdr-spec-kit:config agent_timeout_minutes = 90` sets the attempt timeout.
+
+`[kb]` covers check cards: `dir` is the folder that holds them and their history
+(`~/.config/herdr-spec-kit/kb/` by default), and `deny` lists patterns a card script may not contain. The
+deny lint is a heuristic, not a guarantee.
 
 `[layout] agent_tabs` (default `true`) controls the tabs the kit opens for the spec agent and the
 planner (and for the idea-refine agent of a Haiku coordinator). Set it to `false` to start them with no tab, which keeps the spaces list clean. Open one from the

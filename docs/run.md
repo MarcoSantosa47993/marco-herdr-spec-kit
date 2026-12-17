@@ -7,13 +7,14 @@ file). This page is for people and for anyone changing the kit; no agent reads i
 ## The coordinator session
 
 Run `run` in a session of its own, started with the line `hsk coordinator` prints (the README shows it
-for the default config). It uses the haiku tier's model and the same lean code as the agents, so the two cannot drift.
+for the default config). It uses `[coordinator] model` (unset: the haiku tier's model), `[coordinator] effort` (unset:
+`low`) and the same lean code as the agents, so the two cannot drift.
 `[lean.coordinator]` changes it: for example `tools = ["Bash", "Read", "Write", "Edit", "ToolSearch"]` and
 `strict_mcp = false` keep your MCP servers. `--effort low` fits a coordinator that runs `hsk` and relays
 text, and it has worked well in use: it relays word for word and picks the right `hsk` command.
 `hsk coordinator --effort medium` is there if yours starts misrouting. It keeps slash commands, since you type the
-kit's skills there. `hsk mod install` adds the control room to Herdr, once; `hsk coordinator` re-points its link
-after a plugin update. A default `claude --model haiku` session carries every tool, plugin and connector,
+kit's skills there. Starting a Claude Code session installs or updates the control room where the Herdr app is
+(see [Control room](#control-room)). A default `claude --model haiku` session carries every tool, plugin and connector,
 about 41–55k tokens per request, against about 13k for this one, and runs at your saved effort for Haiku.
 
 ## Tools and cache per role
@@ -137,6 +138,13 @@ returns are looped over inside `hsk`, not in the coordinator's context.
 - A dialog: `dialog` with the screen's last lines. A question dialog blocks the task.
 - The cap (`agent_timeout_minutes`, or `[gates.pr] timeout_minutes` for a gate rule): `failed`. It
   counts from the attempt's start, or from the last `hsk answer`.
+- `hsk answer <file> T<n>` sends the person's words (stdin) to the task's live agent. With none (a fix
+  round settled and ended it, say), it resumes the task's saved session (the last of its `/clear` chain)
+  with the words as the next message, and never sets the task `pending`. On a task with a PR the turn runs
+  as an answer round: no fix round is spent, a push is followed like a fix push, and a reply alone puts the
+  PR back at the stage and status it had. The words are push approval only when they are a clear yes to the
+  commit the handoff names as pending; any new commit blocks for its own yes. `events.jsonl` records `answered` with the resumed session, never
+  the words.
 - `blocked` and `dialog` events with the agent kept name the `worktree`, `branch` and `tasks restore`
   command for the person. When no agent is left on a task without a PR (two failed starts, a refused
   reset), `hsk` removes the worktree via `tasks restore`.
@@ -181,6 +189,10 @@ backup branch. If it refuses, the task blocks and the coordinator says what git 
 
 ## hsk watch
 
+One watcher runs per run: a second `hsk watch` (without `--once`) prints `already_watching` and exits. The
+coordinator therefore starts one at every stop, so no PR goes unwatched while a task is blocked or a
+question waits for the person.
+
 `hsk watch <tasks>` polls the PR of every task with a `pr` whose status is `waiting`, or `done` without
 `merged`. It spends no tokens, starts no agent and never touches a checkout. It prints one line of
 JSON for the first event that needs the coordinator and exits. `--once` polls once and prints
@@ -201,23 +213,25 @@ becomes `done`), removes the group's Herdr worktree and stops watching; a closed
 
 **Bot reviews and feedback.** Once the counted checks pass on the head SHA:
 - For each login in `[approval] bots`, `hsk watch` waits at zero tokens (stage `bot_review`, backoff ceiling from `[timing] bot_review`, default `20m`) until that bot has a submitted review (`APPROVED`, `CHANGES_REQUESTED` or `COMMENTED`) whose commit SHA equals the current head. If `[timing] bot_review` expires first, the task blocks with `bot_timeout`: "no bot review yet" is never treated as clean. On a new head after a fix push, `[approval.rerequest."<bot>"] cmd` (if set; 60s limit, shell-quoted `{pr}`, `{head_sha}`, `{task}`, `{repo}`, `{tasks_file}`) runs once per head to trigger bots that do not run on push.
-- With `[approval] feedback` (`"humans"`, `"bots"`, `"all"` or `"none"`, default `"humans"`), unresolved review threads from authors in scope (plus a bot's `CHANGES_REQUESTED` review body on the head) move the task to `fix_needed` and emit `feedback_found` (or `ask` with `kind: feedback_found` when `[checks] on_fail = "ask"`, or `kind: push_clears_approval` under the approval guard).
+- With `[approval] assessment_pattern` (a regular expression with a named group `level`, such as `Risk:\s*(?P<level>low|medium|high)`), each bot's latest review on the head is read for a risk rating, whatever its state (`COMMENTED` included). The last match in the body counts, so a body that quotes an earlier rating reads right; no match, or a level other than `low`, `medium` or `high`, is `unknown`. `hsk watch` emits `bot_assessed` once per bot and head SHA, with `bot`, `level` and a `say` line: `low` says approval is still needed before ready (under `require = "forge"`); `unknown` says the review has no rating and to check it; `medium` and `high` also count as review feedback, like a `CHANGES_REQUESTED` review (the review in `feedback_found` carries `bot_assessment`).
+- With `[approval] feedback` (`"humans"`, `"bots"`, `"all"` or `"none"`, default `"humans"`), unresolved review threads from authors in scope (plus a bot's `CHANGES_REQUESTED` review body on the head, or a `medium` or `high` rating) move the task to `fix_needed` and emit `feedback_found` (or `ask` with `kind: feedback_found` when `[checks] on_fail = "ask"`, or `kind: push_clears_approval` under the approval guard).
 - Fail closed: unreadable review or thread data blocks immediately (`event: blocked`, `why: unreadable_reviews` or `unreadable_threads`) and never passes.
 
 **Events.** `checks_passed` (no pr.md rule: `status=done` and the cost line), `checks_failed` (the
 failing checks), `feedback_found` (unresolved in-scope threads and bot `CHANGES_REQUESTED` bodies),
-`pr_rule_ready` (a pr.md rule applies after checks, bots and feedback are clean), `merged`, `closed`,
+`pr_rule_ready` (a pr.md rule applies after checks, bots and feedback are clean), `bot_assessed` (a bot's
+risk rating, above), `merged`, `closed`,
 `head_moved`, `conflict`, `no_checks`, `bot_timeout`, `blocked` (`unreadable_reviews` or
 `unreadable_threads`), and `ask` with `kind: push_clears_approval` in place of a
 failure or feedback round on an approved PR that a push would clear, or `kind: checks_failed` /
 `feedback_found` when `[checks] on_fail` is `ask`. A `pr_rule` or `fix_needed` stage repeats its event
 while no other task runs in the same repo. The merge events (`ready`, `dequeued`, `main_passed`,
-`main_failed`) are below.
+`main_failed`, plus `awaiting_approval` and `on_ready_failed`) are below.
 
 **Sidecars.** Each watched task has `plans/<prefix>-handoffs/.T<n>.watch.json`, written atomically:
 the head SHA and when it was seen, the stage (`checks`, `bot_review`, `pr_rule`, `fix_needed`, `fixing`,
-`done`, `queued`, `main_ci`, `merged`), fix rounds, once-only marks (`handled_shas`, `handled_comments`,
-`rerequested_shas`, `no_checks_alerted_sha`, `bot_timeout_sha`, `ready_notified_sha`, `on_ready_pr`,
+`done`, `queued`, `main_ci`, `merged`), fix rounds, once-only marks (`handled_shas`, `handled_comments`, `handled_reviews`,
+`rerequested_shas`, `no_checks_alerted_sha`, `bot_timeout_sha`, `ready_notified_sha`, `awaiting_approval_sha`, `on_ready_sha`,
 `on_merged_sha`, ...), the board's
 summary, and events found but not yet printed (`pending_events`). A mark is set only for the event
 actually printed; the next call prints a queued event before it polls again.
@@ -237,7 +251,7 @@ with `met`, plus `escalate` on an escalation.
 
 `hsk pr-rule <tasks> T<n>` runs the optional pr.md rule once, on a `waiting` PR whose checks are
 already green. A fresh agent gets one turn in the group's Herdr worktree, on the task's branch, and answers with `hsk finish --gate
-pass|fail`. It never waits on CI. The turn is capped by `[gates.pr] timeout_minutes`. A pass marks the
+pass|fail`. It never waits on CI and is told never to push: a rule that needs a commit fails, and `hsk fix` makes it. The turn is capped by `[gates.pr] timeout_minutes`. A pass marks the
 task `done`; a fail with no push leaves it `waiting` at `fix_needed` and writes the reason to
 `T<n>-gate.tail.log`; a push hands the new head back to the watcher (`fix_pushed`). A dialog, exit,
 silence or timeout counts as a fail. If another task runs in the repo it returns `repo_busy`. A PR not
@@ -245,12 +259,13 @@ on the task's branch blocks: the kit never pushes to it.
 
 ## hsk fix
 
-`hsk fix <tasks> T<n> [--yes]` starts one worker in the group's Herdr worktree for one fix round after `checks_failed`,
+`hsk fix <tasks> T<n> [--yes] [--note <text>]` starts one worker in the group's Herdr worktree for one fix round after `checks_failed`,
 `pr_rule_failed` or `feedback_found`. On failed checks it writes the log to `T<n>-gate.log` and its tail to
 `T<n>-gate.tail.log`, and when a failing check's link host matches `[ci."<host>"]` in `pr.toml` it includes
 `hint` and the last 40 lines of `log` (plain shell command, 60s limit, no MCP calls) in the fix message.
 On `feedback_found` it includes each thread's author, path, line, URL and body (and any bot
-`CHANGES_REQUESTED` review body). When `pr.toml` sets `[fix]` (`instructions`, `instructions_file`,
+`CHANGES_REQUESTED` or medium/high-assessed review body, marked "review body, no thread"). `--note` adds
+the person's words to the message unedited; a note is not push approval. When `pr.toml` sets `[fix]` (`instructions`, `instructions_file`,
 `feedback_instructions`, `feedback_instructions_file`, `checks_instructions`, `checks_instructions_file`),
 their expanded text (`{pr}`, `{head_sha}`, `{branch}`, `{task}`, `{repo}`, `{tasks_file}`) is appended to
 the fix message; a missing file fails closed. It resumes the task's session if its transcript changed in
@@ -260,10 +275,19 @@ commit. The coordinator asks for a fresh, explicit yes before each fix push and 
 or force-pushes. On a review-feedback round it may reply to a thread, and may resolve a thread only
 when its author is in `[approval] bots` and only after pushing the fix; it never resolves a human's thread
 (addressed human threads do not re-trigger `feedback_found` on the new head unless new feedback arrives, and
-`ready` waits until the human resolves them).
+`ready` waits until the human resolves them). A finding in a review body has no thread, so the round
+answers it with a PR comment that links the review, even when it changes nothing.
 The coordinator waits on it and settles it like any worker. A round that pushed sets the task back to
 `waiting` for the watcher. A round that pushed nothing, exited, went silent or timed out blocks the
-task: no retry, triage or escalation on a pushed branch.
+task: no retry, triage or escalation on a pushed branch. One exception: after `pr_rule_failed`, a round
+that pushed nothing may still have fixed the PR (a description edited with `gh pr edit` makes no commit), so
+`hsk settle` hands the PR back to the rule instead (`waiting`, stage `pr_rule`): the watcher says
+`pr_rule_ready`, and `hsk pr-rule` re-runs the rule on the PR as it is now. A pass is `checks_passed` and the
+watch goes on; a fail blocks the task with the rule's reason (`why: pr_rule_still_failed` in
+`events.jsonl`). After `feedback_found`, a round that pushed nothing replied instead (`why: fix_replied`):
+the findings it answered are marked handled (review bodies in `handled_reviews`, threads in
+`handled_comments`), and the watch goes on from the same head. After `checks_failed`, a round that pushed
+nothing has fixed nothing, and it blocks.
 
 - **Round cap.** `[checks] max_fix_rounds` rounds per task (default 2). At the cap the task blocks
   with `fix_round_cap`; `--yes` on the person's yes grants one more.
@@ -290,6 +314,7 @@ The approved task line is the merge authority: `merge never|ask|auto`, omitted m
 `pr.toml`'s `[merge] policy` only tightens it: the stricter of the two wins, so a `pr.toml` can turn
 `auto` into `ask` but never `never` into `ask`. `tasks get` shows the result as `effective_merge`, and
 `effective_after_merge` is `main_ci` when either the line's `after_merge` or `[merge] after_merge` says so.
+A `verify check:` task's card and trial can lower the value further ([Check cards](#check-cards)).
 
 `tasks next` lists PRs with a merge step still ahead in `merge_watch` (`why`: `merge`, `needs` for a
 `@merged` or `@verified` dependent, `after_merge`, `verify`, or `main_ci`) and returns `wait` while any remain, so the
@@ -299,15 +324,49 @@ coordinator keeps `hsk watch` running.
 
 For a `done` task whose PR is not merged, once the counted checks pass on the current head, the PR has no
 merge conflict, `[approval] bots` have reviewed that head and there are no unresolved in-scope threads,
-`hsk watch` runs `[hooks] on_ready` once per PR (if set; shell-quoted `{task}`, `{repo}`, `{pr}`,
-`{head_sha}`, `{tasks_file}`, 60s limit; failure logs `on_ready_failed` and does not block) before the
-merge decision. When `[approval] require` is also met (`forge`: the forge says approved; `none`: no wait),
+`hsk on-ready <tasks> T<n>` runs the same hook on demand, on the PR's current head, even if it already ran.
+`hsk watch` runs `[hooks] on_ready` once per head SHA (if set; shell-quoted `{task}`, `{repo}`, `{pr}`,
+`{head_sha}`, `{tasks_file}`, 60s limit) before the merge decision, so a hook can act on the current head.
+A failure does not block: it emits `on_ready_failed` once, with the exit status in `why` and a `say` line,
+and the next poll goes on. While the hook runs, the watcher reads the PR's head every 10 seconds; if the
+head moves (the hook's own gate pushed, say), it kills the hook and its children, logs `on_ready_stopped`
+and emits nothing for the old head. The next poll takes the new head as any other (the kit's push, or
+`head_moved`), and the new head gets its own `on_ready` run once it is clean.
+When `[approval] require` is also met (`forge`: the forge says approved; `none`: no wait),
 it emits `{"event":"ready","task","pr","sha","effective_merge"}` once per head SHA. It fires
 for every policy, `never` included; the coordinator acts on `effective_merge` from the event. A new
-head after a fix push is a new `ready` once it is green and clean, without re-running `on_ready`.
+head after a fix push is a new `ready` once it is green and clean. When the PR is green and clean but
+`require = "forge"` is not met, it emits `awaiting_approval` once per head SHA, with `review_decision` and a
+`say` line naming the PR and what it waits for. `[timing] approval` only paces the polls while it waits;
+it never times out.
+When a check card or its trial lowered the value, the event also carries `merge_reason`.
 When the kit records a merge (at once, or after `main_passed` under `main_ci`), `[hooks] on_merged` runs
 once with `{task}`, `{repo}`, `{pr}`, `{merge_sha}`, `{tasks_file}`; failure logs `on_merged_failed` and
 does not block.
+
+## Check cards
+
+A check card is a reusable after-merge check: its steps in prose, with a script beside it. A task line runs
+one with `verify check:<card> <args>`. The card format and the script contract are in
+[reference.md](../skills/plan/reference.md).
+
+- **The KB.** Cards live in one folder, `~/.config/herdr-spec-kit/kb/` unless `[kb] dir` is set, as
+  `checks/<name>.md` with the script beside it. It sits outside the spec folder, which may be pushed. The
+  planner writes new cards as drafts. A card runs only after you approve it by name, and again after any
+  edit to its script. `hsk approve plan --tasks` refuses a tasks file that names a card that is not approved.
+- **Trial.** The first time the task's PR is `ready`, `hsk watch` (or `hsk tick`) runs the card once with
+  `HSK_VERIFY_PHASE=before`, for at most 300 seconds, and records `trial fail|pass|unknown` on the line.
+  `fail` is the good result. `pass` means the check proves nothing, and `unknown` means it could not be
+  evaluated or was refused. A PR merged before its first `ready` gets no trial. A recorded trial is not run
+  again, on a new head or a retry; `tasks.py set <file> T<n> trial=` clears it.
+- **Cap.** `effective_merge` is the strictest of the line's `merge`, `pr.toml`, the card's `merge_advice`
+  and the trial (`pass` and `unknown` cap at `ask`). A missing card caps at `ask`. A cap only ever lowers
+  the value.
+- **History.** Every card run adds a row to `<kb>/history.jsonl`. `profiles.py checks` reads it to show a
+  card's record when the planner proposes one.
+- **After the merge.** Only exit 0 verifies the task. A failed, unknown or refused `verify` blocks it.
+- **Deny lint.** `[kb] deny` in the config stops a card whose script matches a pattern from being approved.
+  It is a heuristic, not a guarantee: read each script.
 
 ## hsk merge
 
@@ -327,7 +386,8 @@ Then a repo with a merge queue (or `method = "queue"`) gets the PR enqueued: sta
 exits 1 (`merge_failed` or `enqueue_failed` in `events.jsonl`) and leaves the stage as it was, so
 `hsk merge` can run again once the watcher sees green.
 
-In the queue, `hsk watch` shows the position and estimate in the board's summary. A merge records
+A `done` task's PR that someone else queued is detected the same way: stage `queued`, event `enqueued`
+(once per head, with a `say` line), and no `ready`. In the queue, `hsk watch` shows the position and estimate in the board's summary. A merge records
 `merged` as usual. A PR the queue drops gets `dequeued` once per head; the task stays `done` at stage
 `fix_needed` for the person.
 
@@ -351,6 +411,20 @@ After a fix on `main`, `tasks set <file> T<n> status=done` puts the task back un
 `tasks gate` writes the full log to `T<n>-gate.log` and a tail to `T<n>-gate.tail.log`: the
 error-looking lines and the last 80 lines. Retries and triage get the tail first.
 
+## Task actions
+
+The person can act on one task, from the control room or by saying it to the coordinator:
+
+- `hsk stop <file> T<n>` ends the task's agent and blocks the task. Its branch, worktree and uncommitted
+  edits stay, so a retry carries on from them.
+- `hsk resume <file> T<n>` unblocks it (the retry).
+- `hsk escalate <file> T<n>` is a tier-up without triage: end the agent, `tasks reset` (the attempt goes
+  to a backup branch) and dispatch one tier up at the same effort. Refused for a paused run, a task with a
+  PR, a task that never started and one already on `opus`.
+
+A `hsk wait` whose agent was stopped or escalated returns `stale`. `hsk diff <file> T<n>` prints what one
+task changed and changes nothing.
+
 ## Ending an agent
 
 `hcio.end`: close its tab or pane if it has one, `hc kill`, `hc wait --timeout 10`, `hc rm` (retried
@@ -358,25 +432,48 @@ once on "still running"). Only agents the kit started are ended.
 
 ## Control room
 
-`mods/herdr-spec-kit-control-room/` is a Herdr mod: one run as a tab, the focused space's run first, with a
-chip per other live run.
+`mods/herdr-spec-kit-control-room/` is a Herdr mod: one run in a near full-screen dialog, the focused
+space's run first, with a chip per other live run.
 
-Install: `hsk mod install` links the folder into Herdr's mods and records which `python3` and `hsk` to call;
-`hsk coordinator` re-points that link when a plugin update moves the folder. Open:
-`herdr-app do tab.new '{"mod":"herdr-spec-kit-control-room"}'`.
+Install: nothing to do on a machine with the Herdr app. The plugin's `SessionStart` hook
+(`hooks/hooks.json`) runs `hsk mod sync` when a Claude Code session starts, which links the folder into
+Herdr's mods, records which `python3` and `hsk` to call, and re-points both after a plugin update. It is
+silent, changes nothing when they are current, leaves a real folder at the link's path alone and does
+nothing where `~/.config/herdr-app` does not exist. `hsk mod install` does the same by hand, and says what
+it did. Open:
+`herdr-app do mod.open '{"name":"herdr-spec-kit-control-room"}'`, the command palette, or a key bound to
+`mod.open:herdr-spec-kit-control-room` in Herdr's `keys.json`.
 
 It shows:
 
 - the graph: tasks left to right by `needs`, framed by worker group, with a PR pill that opens the PR;
 - the needs-you bar: the report's `needs_you` rows, and any worker Herdr sees at a permission dialog;
-- peek: a click on a task with a live agent (or `Show agent`) opens it over the tab;
+- hover card: a task's title and the opening paragraph of its brief;
+- task actions: `Retry`, `Stop` and `Escalate` in a task's dialog (the last two ask first), each a sentence
+  to the coordinator;
+- reading: a task's brief, handoff and diff, and the run's spec, in a read-only viewer;
+- shell: a click on a task with a live agent (or `Show agent`) opens that agent's own terminal in a dialog,
+  to watch or type in. ✕ closes it and leaves the agent running (Esc goes to the terminal); `Keep as tab`
+  gives the agent its own pane;
+- task details: a click on a task with no live agent opens its status, summary, last handoff line, attempts
+  and PR;
+- coordinator shell: a header button opens the coordinator's terminal the same way, to talk to it from here;
 - attempt trails: one chip per attempt (`tier:effort`, result, cost, triage class), start and duration on hover;
 - the ticker: the report's last 50 events, newest first. The tick's step record is hidden beside the line it
   repeats.
 
-It only reads `hsk runs` and `hsk report`, every 2 seconds while shown. It never runs a state-changing `hsk`
-or `tasks.py` command or writes to the run folder. Every action on the run is a sentence sent with `hc send`
-to the coordinator's terminal, which acts on it as your word:
+Opening it starts a watcher (`watcher.js`): a copy of the mod in an empty window that Herdr keeps across
+restarts. Every 10 seconds it reads the live runs and posts a toast for each new needs-you row; a click
+opens the dialog on that run.
+
+On another connected machine it runs `hsk` there, the newest one in `~/.claude/plugins/cache`, through
+herdr-core. Nothing is installed on that machine beyond the plugin.
+
+It only reads `hsk runs` and `hsk report`, every 2 seconds while shown, and `hsk diff` and a task's files
+when you open them. It never runs a state-changing `hsk`
+or `tasks.py` command or writes to the run folder. What you type in a shell it opens goes to that agent, as
+in any pane. Each needs-you button and task action is a sentence sent with `hc send` to the
+coordinator's terminal, which acts on it as your word:
 
 | Button | Sentence |
 |---|---|
@@ -384,5 +481,8 @@ to the coordinator's terminal, which acts on it as your word:
 | Fix | `T3: send the code-review findings back to the worker and fix them.` |
 | Answer | `Answer for T3: <your words>` |
 | Resume | `Resume the run.` |
+| Retry | `Retry T3.` |
+| Stop (asks first) | `Stop T3.` |
+| Escalate (asks first) | `Escalate T3.` |
 
 With no coordinator running the buttons are off.

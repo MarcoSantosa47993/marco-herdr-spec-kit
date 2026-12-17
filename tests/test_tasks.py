@@ -3,6 +3,7 @@
 Run from the repo root: python3 -m unittest discover -s tests -v
 """
 
+import hashlib
 import json
 import os
 import re
@@ -1360,6 +1361,151 @@ class Verify(unittest.TestCase):
         self.assertEqual((code, out["exit"]), (5, 124))
 
 
+class VerifyCheck(unittest.TestCase):
+    SCRIPT = ('#!/bin/sh\n'
+              'echo "noise secret-ish"\n'
+              'echo "STEP 1 access: pass ok"\n'
+              'echo "STEP 2 phase: pass $HSK_VERIFY_PHASE"\n'
+              'echo "STEP x bad: pass"\n'
+              'echo "STEP 3 label: unknown $2" >&2\n'
+              'echo "$@" >> "$(dirname "$0")/ran"\n'
+              'exit ${1}\n')
+
+    def setup_card(self, exit_code="0", status="approved", script=None, sha=None, deny=(),
+                   mode=0o755, args=None):
+        script = self.SCRIPT if script is None else script
+        args = "%s 'a b;$x'" % exit_code if args is None else args
+        task = "repo . · tier haiku · gate pr · status done · pr https://x/1 · verify check:c " + args
+        self.fx = Fixture(self, line(1, task, checked=True))
+        self.kb = os.path.join(self.fx.root, "kb")
+        self.checks = os.path.join(self.kb, "checks")
+        os.makedirs(self.checks)
+        path = os.path.join(self.checks, "c.sh")
+        with open(path, "w") as f:
+            f.write(script)
+        os.chmod(path, mode)
+        sha = hashlib.sha256(script.encode()).hexdigest() if sha is None else sha
+        with open(os.path.join(self.checks, "c.md"), "w") as f:
+            f.write("---\ntype: check\nstatus: %s\nparams: [code, value]\nrun: c.sh\n"
+                    "merge_advice: ask\nsha256: %s\n---\n1. step\n" % (status, sha))
+        self.env = dict(os.environ, HOME=self.fx.root,
+                        HSK_CONFIG_JSON=json.dumps({"kb": {"dir": self.kb, "deny": list(deny)}}))
+        self.before = self.fx.text()
+
+    def verify(self, *extra):
+        return run("verify", self.fx.path, "T1", *extra, env=self.env)
+
+    def history(self):
+        try:
+            with open(os.path.join(self.kb, "history.jsonl")) as f:
+                return [json.loads(l) for l in f]
+        except FileNotFoundError:
+            return []
+
+    def ran(self):
+        return os.path.exists(os.path.join(self.checks, "ran"))
+
+    def assert_refused(self, why, **kw):
+        self.setup_card(**kw)
+        for phase in ("after", "before"):
+            code, out, _ = self.verify("--phase", phase)
+            self.assertEqual((code, sorted(out), out["result"], out["passed"]),
+                             (5, ["passed", "result", "why"], "refused", False))
+            self.assertIn(why, out["why"])
+        self.assertEqual((self.ran(), self.history(), self.fx.text()), (False, [], self.before))
+
+    def test_refuses_an_unapproved_card(self):
+        self.assert_refused("draft", status="draft")
+
+    def test_refuses_a_retired_card(self):
+        self.assert_refused("retired", status="retired")
+
+    def test_refuses_a_changed_script(self):
+        self.assert_refused("sha256", sha="0" * 64)
+
+    def test_refuses_a_card_without_a_sha256(self):
+        self.assert_refused("sha256", sha="")
+
+    def test_refuses_a_deny_hit(self):
+        self.assert_refused("deny pattern", deny=["noise"])
+
+    def test_refuses_a_missing_card(self):
+        self.setup_card()
+        os.remove(os.path.join(self.checks, "c.md"))
+        code, out, _ = self.verify()
+        self.assertEqual((code, out["result"]), (5, "refused"))
+        self.assertIn("missing", out["why"])
+
+    def test_refuses_a_wrong_arg_count_and_a_script_that_cannot_run(self):
+        self.assert_refused("takes 2 args", args="0")
+        self.assert_refused("not executable", mode=0o644)
+
+    def test_bad_deny_regex_is_a_usage_error(self):
+        self.setup_card(deny=["("])
+        code, _, err = self.verify()
+        self.assertEqual((code, self.ran()), (1, False))
+        self.assertIn("kb.deny", err)
+
+    def test_after_pass_records_verified_history_and_steps_only(self):
+        self.setup_card()
+        code, out, _ = self.verify()
+        self.assertEqual((code, out["result"], out["passed"], out["exit"], out["timed_out"]),
+                         (0, "pass", True, 0, False))
+        self.assertEqual(out["steps"], ["STEP 1 access: pass ok", "STEP 2 phase: pass after",
+                                        "STEP 3 label: unknown a b;$x"])
+        self.assertNotIn("noise", json.dumps(out))
+        self.assertTrue(out["log"].endswith("T1-verify.log"))
+        self.assertRegex(out["verified"], r"^\d{4}-")
+        self.assertIn("verified 20", self.fx.text())
+        row, = self.history()
+        date = row.pop("date")
+        self.assertRegex(date, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(row, {"card": "c", "task": "T1", "tasks_file": self.fx.path,
+                               "pr": "https://x/1", "phase": "after", "result": "pass", "exit": 0})
+
+    def test_after_fail_and_unknown_do_not_verify(self):
+        for exit_code, result in (("1", "fail"), ("75", "unknown")):
+            self.setup_card(exit_code)
+            code, out, _ = self.verify()
+            self.assertEqual((code, out["result"], out["passed"]), (5, result, False))
+            self.assertEqual(len(out["steps"]), 3)
+            self.assertNotIn("verified", out)
+            self.assertEqual(self.fx.text(), self.before)
+            self.assertEqual([r["result"] for r in self.history()], [result])
+
+    def test_before_never_changes_the_task(self):
+        for exit_code, want, result in (("0", 0, "pass"), ("1", 5, "fail"), ("75", 5, "unknown")):
+            self.setup_card(exit_code)
+            code, out, _ = self.verify("--phase", "before")
+            self.assertEqual((code, out["result"]), (want, result))
+            self.assertEqual(out["steps"][1], "STEP 2 phase: pass before")
+            self.assertNotIn("verified", out)
+            self.assertTrue(out["log"].endswith("T1-verify-before.log"))
+            self.assertEqual(self.fx.text(), self.before)
+            self.assertEqual([(r["phase"], r["exit"]) for r in self.history()],
+                             [("before", int(exit_code))])
+
+    def test_timeout_is_unknown(self):
+        self.setup_card(script="#!/bin/sh\nsleep 30\n")
+        code, out, _ = self.verify("--timeout", "1")
+        self.assertEqual((code, out["result"], out["timed_out"]), (5, "unknown", True))
+        self.assertEqual(self.history()[0]["result"], "unknown")
+
+    def test_history_appends(self):
+        self.setup_card("1")
+        self.verify("--phase", "before")
+        self.verify()
+        self.assertEqual([r["phase"] for r in self.history()], ["before", "after"])
+
+    def test_cmd_has_no_before_phase(self):
+        fx = Fixture(self, line(1, "repo . · tier haiku · gate pr · verify cmd:true · status done",
+                                checked=True))
+        code, _, err = run("verify", fx.path, "T1", "--phase", "before")
+        self.assertEqual(code, 1)
+        self.assertIn("before", err)
+        self.assertNotIn("verified", fx.text())
+
+
 class VerifyOutcomes(unittest.TestCase):
     """`verify` records pass, fail or unknown. Unknown blocks like a failure."""
 
@@ -1961,6 +2107,84 @@ class VerifiedLint(unittest.TestCase):
         self.assertEqual(errors, ["T2: needs T1@verified, but T1 has no verify"])
 
 
+class VerifyCheckLint(unittest.TestCase):
+    BASE = "repo . · tier haiku · status pending · gate pr · "
+
+    def lint(self, verify, status="draft", card="approved", params="[a, b, c]", extra=()):
+        fx = Fixture(self, "".join(line(n, rest) for n, rest in
+                                   enumerate((self.BASE + verify,) + tuple(extra), 1)),
+                     status=status, briefs=range(1, len(extra) + 2))
+        kb = os.path.join(fx.root, "kb")
+        os.makedirs(os.path.join(kb, "checks"))
+        with open(os.path.join(kb, "checks", "c.md"), "w") as f:
+            f.write("---\ntype: check\nstatus: %s\nparams: %s\nrun: c.sh\n---\n" % (card, params))
+        # A script that would leave a mark if lint ran it.
+        self.mark = os.path.join(fx.root, "ran")
+        with open(os.path.join(kb, "checks", "c.sh"), "w") as f:
+            f.write("touch %s\n" % self.mark)
+        env = dict(os.environ, HOME=fx.root,
+                   HSK_CONFIG_JSON=json.dumps({"kb": {"dir": kb}}))
+        code, out, err = run("lint", fx.path, "--plan", env=env)
+        self.assertIsNotNone(out, err)
+        errors = [e for e in out["errors"] if not e.startswith("plan: ")]
+        warnings = [w for w in out["warnings"] if "card c " in w]
+        self.assertFalse(os.path.exists(self.mark))
+        return code, errors, warnings
+
+    def assert_one_error(self, text, verify, **kw):
+        _, errors, _ = self.lint(verify, **kw)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(text, errors[0])
+
+    def test_right_arg_count(self):
+        _, errors, warnings = self.lint("verify check:c one 'two words' \"3\"")
+        self.assertEqual((errors, warnings), ([], []))
+
+    def test_no_params(self):
+        self.assertEqual(self.lint("verify check:c", params="[]")[1], [])
+
+    def test_wrong_arg_count(self):
+        self.assert_one_error("takes 3 args, got 2", "verify check:c a b")
+        self.assert_one_error("takes 3 args, got 4", "verify check:c a b c d")
+
+    def test_missing_card(self):
+        self.assert_one_error("card nope is missing", "verify check:nope a")
+
+    def test_card_name_stays_in_the_folder(self):
+        self.assert_one_error("bad card name", "verify check:../checks/c a b c")
+
+    def test_bad_quote(self):
+        self.assert_one_error("bad verify args", "verify check:c a b 'c")
+
+    def test_separator_in_args(self):
+        self.assert_one_error("cannot contain ' · '", "verify check:c a b c · d")
+
+    def test_second_verify_segment(self):
+        for verify in ("verify check:c a b c · verify cmd:true",
+                       "verify cmd:true · verify cmd:true"):
+            self.assert_one_error("more than one verify", verify)
+
+    def test_other_forms(self):
+        for verify in ("verify true", "verify check:", "verify check: c a b c", "verify cmd:",
+                       "verify"):
+            self.assert_one_error("cmd:<command> or check:<card>", verify)
+
+    def test_unapproved_card_warns_on_a_draft_tasks_file_and_errors_once_approved(self):
+        for card in ("draft", "retired"):
+            code, errors, warnings = self.lint("verify check:c a b c", card=card)
+            self.assertEqual((errors, len(warnings)), ([], 1), card)
+            self.assertIn("card c is %s" % card, warnings[0])
+            code, errors, warnings = self.lint("verify check:c a b c", card=card,
+                                               status="approved")
+            self.assertEqual((code, len(errors), warnings), (2, 1, []), card)
+            self.assertIn("card c is %s" % card, errors[0])
+
+    def test_verified_edge_accepts_a_check(self):
+        _, errors, _ = self.lint("verify check:c a b c",
+                                 extra=("needs T1@verified · " + self.BASE[:-3],))
+        self.assertEqual(errors, [])
+
+
 class MergeKeys(unittest.TestCase):
     BASE = "repo . · tier haiku · gate pr · "
 
@@ -2163,6 +2387,95 @@ class MergePolicy(unittest.TestCase):
         self.assertEqual((out["state"], out["merge_watch"]), ("wait", [{"id": "T1", "pr": self.PR, "why": "main_ci"}]))
         run("set", fx.path, "T1", "merged=now")
         self.assertEqual(self.next_state(fx)["state"], "complete")
+
+
+class CardMergeCap(unittest.TestCase):
+    """The check card and the trial only ever lower the merge policy of a `verify check:` task."""
+
+    BASE = "repo . · tier haiku · gate pr · status pending · "
+
+    def fixture(self, seg, advice="auto"):
+        fx = Fixture(self, line(1, self.BASE + seg))
+        kb = os.path.join(fx.root, "kb")
+        os.makedirs(os.path.join(kb, "checks"))
+        if advice is not None:
+            with open(os.path.join(kb, "checks", "c.md"), "w") as f:
+                f.write("---\ntype: check\nstatus: approved\nparams: []\nrun: c.sh\n"
+                        "merge_advice: %s\n---\n" % advice)
+        self.env = dict(os.environ, HOME=fx.root, XDG_CONFIG_HOME=os.path.join(fx.root, "cfg"),
+                        HSK_CONFIG_JSON=json.dumps({"kb": {"dir": kb}}))
+        return fx
+
+    def get(self, seg, advice="auto"):
+        fx = self.fixture(seg, advice)
+        code, task, err = run("get", fx.path, "T1", env=self.env)
+        self.assertEqual(code, 0, err)
+        return task["effective_merge"], task.get("effective_merge_reason")
+
+    def test_trial_is_a_runner_key(self):
+        fx = self.fixture("verify check:c")
+        for value in ("pass", "fail", "unknown"):
+            code, _, err = run("set", fx.path, "T1", "trial=" + value, env=self.env)
+            self.assertEqual(code, 0, err)
+            self.assertIn("· trial %s" % value, fx.text())
+        before = fx.text()
+        self.assertNotEqual(run("set", fx.path, "T1", "trial=maybe", env=self.env)[0], 0)
+        self.assertEqual(fx.text(), before)
+
+    def test_lint_rejects_another_trial_value(self):
+        for value, bad in (("maybe", True), ("unknown", False)):
+            fx = self.fixture("verify check:c · trial " + value)
+            _, out, err = run("lint", fx.path, env=self.env)
+            self.assertIsNotNone(out, err)
+            self.assertEqual(any("bad trial" in e for e in out["errors"]), bad, out["errors"])
+
+    def test_card_advice_caps_an_auto_line(self):
+        for advice in ("ask", "never"):
+            self.assertEqual(self.get("merge auto · verify check:c", advice),
+                             (advice, "check card c says %s" % advice))
+
+    def test_card_never_raises_the_line(self):
+        self.assertEqual(self.get("merge ask · verify check:c", "auto"), ("ask", None))
+        self.assertEqual(self.get("merge never · verify check:c", "ask"), ("never", None))
+        self.assertEqual(self.get("verify check:c", "auto"), ("never", None))
+
+    def test_missing_card_caps_at_ask(self):
+        self.assertEqual(self.get("merge auto · verify check:c", None),
+                         ("ask", "check card c is missing"))
+
+    def test_bad_advice_and_bad_name_cap_at_ask(self):
+        self.assertEqual(self.get("merge auto · verify check:c", "sometimes"),
+                         ("ask", "check card c has no valid merge_advice"))
+        for spec in ("../checks/c", "c 'open"):
+            merge, reason = self.get("merge auto · verify check:" + spec)
+            self.assertEqual(merge, "ask", spec)
+            self.assertIn("cannot read the check card", reason)
+
+    def test_trial_caps(self):
+        for trial, merge, reason in (
+                ("pass", "ask", "check passes before the change, proves nothing"),
+                ("unknown", "ask", "cannot evaluate"),
+                ("maybe", "ask", "cannot evaluate"),
+                ("fail", "auto", None)):
+            self.assertEqual(self.get("merge auto · verify check:c · trial " + trial),
+                             (merge, reason), trial)
+
+    def test_strictest_of_card_and_trial_wins(self):
+        self.assertEqual(self.get("merge auto · verify check:c · trial pass", "never"),
+                         ("never", "check card c says never"))
+
+    def test_pr_toml_still_tightens(self):
+        fx = self.fixture("merge auto · verify check:c", "ask")
+        gates = os.path.join(self.env["XDG_CONFIG_HOME"], "herdr-spec-kit", "gates")
+        os.makedirs(gates)
+        with open(os.path.join(gates, "pr.toml"), "w") as f:
+            f.write('[merge]\npolicy = "never"\n')
+        _, task, err = run("get", fx.path, "T1", env=self.env)
+        self.assertEqual((task["effective_merge"], task.get("effective_merge_reason")),
+                         ("never", None), err)
+
+    def test_no_check_no_cap(self):
+        self.assertEqual(self.get("merge auto · verify cmd:true · trial pass", None), ("auto", None))
 
 
 class Board(unittest.TestCase):

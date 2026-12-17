@@ -7,8 +7,10 @@ Watched: tasks with a `pr` whose status is `waiting`, or `done` without `merged`
 
 Sidecar `plans/<prefix>-handoffs/.T<n>.watch.json` (written atomically): `head_sha`, `head_seen_at`,
 `merge_seen_at`, `stage` (checks, pr_rule, fix_needed, done, queued, main_ci, merged), `fix_rounds`,
-`extra_fix_rounds`, `handled_shas` (also `conflict:<sha>`, `ask:<sha>` and `dequeued:<sha>`), `handled_comments`,
-`rerun_shas`, `ready_notified_sha`, `no_checks_alerted_sha`, `on_merged_sha`, `summary`, `polled_at`,
+`extra_fix_rounds`, `handled_shas` (also `conflict:<sha>`, `ask:<sha>`, `dequeued:<sha>` and
+`assessed:<bot>:<sha>`), `handled_comments`, `handled_reviews`, `rerun_shas`, `ready_notified_sha`, `awaiting_approval_sha`,
+`on_ready_sha`, `no_checks_alerted_sha`, `on_merged_sha`, `rule_recheck` (set by hsk settle: the next pr.md
+turn re-checks a fix round that pushed nothing), `summary`, `polled_at`,
 `cost_recorded_attempt` (the number of `attempts` when a cost line was last written: one line per attempt),
 `expect_new_head` (the kit pushed: take the next head SHA without an event; set by `mark_kit_push`), plus
 `pending_events` (events found but not yet printed, each with the once-only mark to set when it is) and
@@ -34,11 +36,24 @@ overrides the forge's rules. With `[checks] on_fail = "ask"`, every `checks_fail
 
 Ready: a `done` task's PR whose checks pass on the current head and whose approval is satisfied (pr.toml's
 `[approval] require`: "forge" waits for `approved`, "none" does not) emits `ready` with the task's
-`effective_merge`, once per head SHA (`ready_notified_sha`), for every policy; the PR stays watched for `merged`.
+`effective_merge` (capped by `tasks.merge_cap`), once per head SHA (`ready_notified_sha`), for every policy; the PR stays watched for `merged`.
+When a cap lowered it, the event also has `merge_reason`. Before the first `ready` of a `verify check:` task
+the card runs once with `--phase before` (at most 300 s), recorded as `trial` and in a `trial` event.
+Clean but not approved: `awaiting_approval` once per head SHA. `[hooks] on_ready` runs once per head SHA when
+it first reaches the clean state; a failure is `on_ready_failed`, and a head that moves while it runs kills it.
+
+Bot assessment: with pr.toml's `[approval] assessment_pattern`, each bot's latest review on the head is read
+for a risk `level` (the last match; `unknown` when none): `bot_assessed` once per bot and head SHA, and a
+`medium` or `high` level is feedback like `CHANGES_REQUESTED`.
 
 Merge queue: after `hsk merge` enqueues a PR (stage `queued`), the summary carries its queue entry (state,
 position, eta) and a `RemovedFromMergeQueueEvent` after the last push emits `dequeued`, once per head SHA,
-setting the stage to `fix_needed`. A merge from the queue is recorded as `merged` like any other.
+setting the stage to `fix_needed`. A merge from the queue is recorded as `merged` like any other. A done
+task's PR found in the queue that the kit did not enqueue is recorded the same way (stage `queued`) and
+emits `enqueued` once per head instead of `ready`.
+
+One watcher per run: without `--once`, `hsk watch` holds runs/<key>/watch.lock; a second one prints
+`already_watching` and exits, so the coordinator may start one at every stop.
 
 Delivery: a once-only mark (`handled_shas`, `no_checks_alerted_sha`, ...) means "the event reached the
 caller", so it is set only for the event actually printed. Other events found in the same poll wait in
@@ -46,11 +61,14 @@ caller", so it is set only for the event actually printed. Other events found in
 """
 
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
 import os
+import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -67,11 +85,16 @@ FAIL_CONCLUSIONS = ("FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACT
 FAIL_STATES = ("FAILURE", "ERROR")
 SUBMITTED_REVIEWS = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
 HOOK_TIMEOUT = 60
+HOOK_HEAD_CHECK = 10.0  # seconds between head checks while on_ready runs (scaled down by HSK_WATCH_POLL)
+HOOK_STOPPED = "stopped: the PR's head moved"
+RISK_LEVELS = ("low", "medium", "high")
+TRIAL_TIMEOUT = 300  # seconds a check card may take before the first `ready`
+TRIAL_REASONS = {"pass": "check passes before the change, proves nothing", "unknown": "cannot evaluate"}
 FLOOR, MAX_CEILING = 30.0, 900.0
 # Stage -> its [timing] key; any other stage: "checks".
 STAGE_TIMING = {"bot_review": "bot_review", "done": "approval", "queue": "queue", "queued": "queue",
                 "main_ci": "main_ci"}
-LIST_MARKS = ("handled_shas", "handled_comments", "rerun_shas")
+LIST_MARKS = ("handled_shas", "handled_comments", "handled_reviews", "rerun_shas")
 REPEATED = ("pr_rule", "fix_needed")
 REVIEW_WORDS = {"REVIEW_REQUIRED": "review required", "APPROVED": "approved",
                 "CHANGES_REQUESTED": "changes requested"}
@@ -87,8 +110,44 @@ def thread_key(th):
                                              th.get("line") or "", (th.get("body") or "")[:80])
 
 
+def review_key(rv):
+    """A review-body finding's key: its URL, else its author and the start of its body."""
+    return rv.get("url") or "%s:%s" % (rv.get("author") or rv.get("login") or "", (rv.get("body") or "")[:80])
+
+
 def reviews_of(snap):
     return snap.get("all_reviews") if snap.get("all_reviews") is not None else (snap.get("reviews") or [])
+
+
+def latest_bot_reviews(snap, sha, bots):
+    """The latest review on `sha` of each bot in scope, in first-seen order: the listed [approval] bots, or
+    with none listed any bot author (whose review may also carry no commit)."""
+    listed = {login_key(b) for b in bots or []}
+    latest, order = {}, []
+    for r in reviews_of(snap):
+        login = r.get("login")
+        if not login:
+            continue
+        key = login_key(login)
+        if not (key in listed or r.get("bot")) or (listed and key not in listed):
+            continue
+        c = r.get("commit")
+        if c == sha or (c is None and not listed):
+            if key not in latest:
+                order.append(key)
+            latest[key] = r
+    return [(key, latest[key]) for key in order]
+
+
+def assessment(body, pattern):
+    """The risk level in a review body under pr.toml's `[approval] assessment_pattern`: the `level` group of
+    the last match (so a body quoting an earlier rating reads right), lower-cased; `unknown` when nothing
+    matches or the level is not low, medium or high."""
+    level = None
+    for m in re.finditer(pattern, body or ""):
+        level = m.group("level")
+    level = (level or "").strip().lower()
+    return level if level in RISK_LEVELS else "unknown"
 
 
 def missing_bots(snap, sha, bots):
@@ -100,21 +159,41 @@ def missing_bots(snap, sha, bots):
     return [b for b in bots if login_key(b) not in seen]
 
 
-def run_hook(cmd, cwd, values):
+def kill_group(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    p.communicate()
+
+
+def run_hook(cmd, cwd, values, stop=None, every=HOOK_HEAD_CHECK):
     """Run a pr.toml command ([hooks], [approval.rerequest]) with shell-quoted placeholders and a 60s cap.
-    Returns None on exit 0, else a one-line reason."""
+    Returns None on exit 0, else a one-line reason. With `stop`, a callable asked every `every` seconds while
+    the command runs: when it says True, the command and its children are killed and HOOK_STOPPED returned."""
     for k, v in values.items():
         cmd = cmd.replace("{%s}" % k, shlex.quote(str(v or "")))
     try:
-        p = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=HOOK_TIMEOUT,
-                           stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return "timed out after %ds" % HOOK_TIMEOUT
+        p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
     except OSError as e:
         return str(e)
+    deadline = time.monotonic() + HOOK_TIMEOUT
+    while True:
+        left = deadline - time.monotonic()
+        try:
+            stdout, stderr = p.communicate(timeout=max(0.0, min(every, left) if stop else left))
+            break
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                kill_group(p)
+                return "timed out after %ds" % HOOK_TIMEOUT
+            if stop():
+                kill_group(p)
+                return HOOK_STOPPED
     if p.returncode == 0:
         return None
-    tail = (p.stderr or p.stdout or "").strip().splitlines()
+    tail = (stderr or stdout or "").strip().splitlines()
     return "exit %d%s" % (p.returncode, (": " + tail[-1][:200]) if tail else "")
 
 
@@ -423,15 +502,61 @@ class Watch:
                 "merge_sha": merge_sha or "", "tasks_file": self.tf.path}
 
     def run_on_ready(self, t, w, pr, sha, settings):
+        """`[hooks] on_ready` once per head SHA. While it runs the head is checked every few seconds: when it
+        moves, the hook is killed (`on_ready_stopped`) and the next head starts a new run. Returns "stopped",
+        an `on_ready_failed` event (its exit status in `why`), or None when it passed or did not run."""
         cmd = settings["hooks"]["on_ready"]
-        if not cmd or w.get("on_ready_pr") == pr:
-            return
-        w["on_ready_pr"] = pr
-        why = run_hook(cmd, self.repo_cwd(t), self.hook_values(t, pr, head_sha=sha))
+        if not cmd or w.get("on_ready_sha") == sha:
+            return None
+        w["on_ready_sha"] = sha
+        forge = forges.forge_for(pr)
+
+        def moved():
+            try:
+                head = forge.pr(pr).get("head_sha")
+            except forges.ForgeError:
+                return False
+            return bool(head) and head != sha
+        every = HOOK_HEAD_CHECK * min(1.0, max(self.floor / FLOOR, 0.1))
+        why = run_hook(cmd, self.repo_cwd(t), self.hook_values(t, pr, head_sha=sha), stop=moved, every=every)
+        if why == HOOK_STOPPED:
+            self.log(t, event="on_ready_stopped", pr=pr, sha=sha)
+            return "stopped"
         if why:
             self.log(t, event="on_ready_failed", pr=pr, sha=sha, why=why)
-        else:
-            self.log(t, event="on_ready", pr=pr, sha=sha)
+            num = forges.parse_url(pr)[3] if forges.parse_url(pr) else "?"
+            say = ("PR #%s's [hooks] on_ready failed on `%s`: %s. The watch goes on; check the hook."
+                   % (num, sha[:7], why))
+            return {"event": "on_ready_failed", "task": t.id, "pr": pr, "sha": sha, "why": why, "say": say}
+        self.log(t, event="on_ready", pr=pr, sha=sha)
+        return None
+
+    def on_demand_ready(self, tid):
+        """`hsk on-ready`: run `[hooks] on_ready` now on the PR's current head, whatever ran before.
+        Returns the event."""
+        t = self.task(tid)
+        pr = t and t.get("pr")
+        forge = forges.forge_for(pr) if pr else None
+        if forge is None:
+            raise tasks.Usage("%s has no PR the kit can read" % tid)
+        settings = tasks.pr_toml(self.tf, t)[0]
+        if not settings["hooks"]["on_ready"]:
+            raise tasks.Usage("no [hooks] on_ready in pr.toml")
+        try:
+            sha = forge.pr(pr).get("head_sha")
+        except forges.ForgeError as e:
+            raise tasks.Usage(str(e))
+        hook = self.run_on_ready(t, {}, pr, sha, settings)
+        if hook == "stopped":
+            raise tasks.Usage("on_ready %s; run it again" % HOOK_STOPPED)
+        # Read the sidecar only now: a running watch may have written it while the hook ran.
+        w = read_sidecar(self.tf, t)
+        w["on_ready_sha"] = sha
+        write_sidecar(self.tf, t, w)
+        if hook:
+            return hook
+        say = "[hooks] on_ready ran for %s's PR on `%s`." % (tid, (sha or "?")[:7])
+        return {"event": "on_ready", "task": tid, "pr": pr, "sha": sha, "say": say}
 
     def run_on_merged(self, t, w, pr, merge_sha, settings):
         cmd = settings["hooks"]["on_merged"]
@@ -511,6 +636,37 @@ class Watch:
         return ("event", ({"event": "bot_timeout", "task": t.id, "pr": pr, "sha": sha, "bots": missing, "say": say},
                           {"bot_timeout_sha": sha}))
 
+    def assess_bots(self, t, w, pr, snap, sha, settings):
+        """With `[approval] assessment_pattern`, `bot_assessed` once per bot and head SHA: the risk level read
+        from the bot's latest review body on `sha`, with the line the coordinator tells the person. Returns
+        (event, mark) or None. A medium or high level is also feedback (check_feedback)."""
+        pattern = settings["approval"].get("assessment_pattern")
+        if not pattern:
+            return None
+        done = w.get("handled_shas") or []
+        for key, r in latest_bot_reviews(snap, sha, settings["approval"]["bots"]):
+            tag = "assessed:%s:%s" % (key, sha)
+            if tag in done:
+                continue
+            level = assessment(r.get("body"), pattern)
+            bot, short, num = r.get("login"), sha[:7], snap.get("number")
+            if level == "low":
+                say = "%s rated risk low on `%s` (PR #%s)." % (bot, short, num)
+                if settings["approval"]["require"] == "forge" and not approved(snap):
+                    say += " Approval is still needed before ready."
+            elif level in ("medium", "high"):
+                say = "%s rated risk %s on `%s` (PR #%s)" % (bot, level, short, num)
+                if settings["approval"]["feedback"] in ("bots", "all"):
+                    say += ": that counts as review feedback, so a fix round follows."
+                else:
+                    say += ". [approval] feedback leaves bot reviews out, so no fix round follows: check it."
+            else:
+                say = "%s's review on `%s` (PR #%s) has no risk rating. Check it." % (bot, short, num)
+            self.log(t, event="bot_assessed", bot=bot, level=level, sha=sha)
+            return ({"event": "bot_assessed", "task": t.id, "pr": pr, "sha": sha, "bot": bot, "level": level,
+                     "review": r.get("url"), "say": say}, {"handled_shas": tag})
+        return None
+
     def check_feedback(self, t, w, forge, pr, snap, sha, settings, top):
         """Check [approval] feedback on `sha`: ("clean", None), ("rate_limited", None),
         ("waiting_fix", None), ("awaiting_resolve", threads) or ("event", (event, mark))."""
@@ -535,12 +691,16 @@ class Watch:
                 p["due"] = time.monotonic() + self.floor
         listed_bots = {login_key(b) for b in settings["approval"]["bots"]}
         handled = set(w.get("handled_comments") or [])
+        replied = set(w.get("handled_reviews") or [])
         actionable_threads = []
         awaiting_human = []
         for th in (threads or []):
             is_listed = login_key(th.get("author")) in listed_bots
             is_bot = is_listed or bool(th.get("bot"))
             if is_bot:
+                # A bot thread a reply-only fix round answered (settle_fix marks it) needs no further round.
+                if thread_key(th) in handled:
+                    continue
                 if mode in ("bots", "all") and (is_listed if listed_bots else True):
                     actionable_threads.append(th)
             elif mode in ("humans", "all"):
@@ -549,28 +709,20 @@ class Watch:
                 else:
                     actionable_threads.append(th)
         bot_reviews = []
+        pattern = settings["approval"].get("assessment_pattern")
         if mode in ("bots", "all"):
-            latest_by_bot, order = {}, []
-            for r in reviews_of(snap):
-                login = r.get("login")
-                if not login:
-                    continue
-                key = login_key(login)
-                is_listed = key in listed_bots
-                is_bot = is_listed or bool(r.get("bot"))
-                if not is_bot or (listed_bots and not is_listed):
-                    continue
-                c = r.get("commit")
-                if c == sha or (c is None and not listed_bots):
-                    if key not in latest_by_bot:
-                        order.append(key)
-                    latest_by_bot[key] = r
-            for key in order:
-                r = latest_by_bot[key]
+            for key, r in latest_bot_reviews(snap, sha, settings["approval"]["bots"]):
                 has_thread = any(login_key(th.get("author")) == key for th in actionable_threads)
-                if r.get("state") == "CHANGES_REQUESTED" and ((r.get("body") or "").strip() or not has_thread):
-                    bot_reviews.append({"author": r.get("login"), "bot": True, "body": r.get("body") or "",
-                                        "url": r.get("url")})
+                level = assessment(r.get("body"), pattern) if pattern else None
+                if not (r.get("state") == "CHANGES_REQUESTED" or level in ("medium", "high")):
+                    continue
+                if (r.get("body") or "").strip() or not has_thread:
+                    item = {"author": r.get("login"), "bot": True, "body": r.get("body") or "", "url": r.get("url")}
+                    if review_key(item) in replied:
+                        continue
+                    if level:
+                        item["bot_assessment"] = level
+                    bot_reviews.append(item)
         if actionable_threads or bot_reviews:
             fb_hash = hashlib.sha1(json.dumps([actionable_threads, bot_reviews],
                                               sort_keys=True).encode()).hexdigest()[:12]
@@ -710,6 +862,8 @@ class Watch:
                 found = self.guard(t, snap, sha, w["stage_event"], {}, settings)
         elif t.get("status") == "waiting" and stage in ("checks", "bot_review"):
             found = self.decide(t, w, snap, sha, ev, settings, top)
+        elif t.get("status") == "done" and snap.get("queue") and stage != "queued":
+            found = self.joined_queue(t, w, sha)
         elif t.get("status") == "done" and stage == "queued":
             found = self.queued(t, w, snap, sha)
         elif t.get("status") == "done":
@@ -881,6 +1035,9 @@ class Watch:
             return bev
         if bstate != "clean":
             return None
+        found = self.assess_bots(t, w, pr, snap, sha, settings)
+        if found:
+            return found
         fstate, fev = self.check_feedback(t, w, forges.forge_for(pr), pr, snap, sha, settings, top)
         if fstate == "event":
             return fev
@@ -902,30 +1059,88 @@ class Watch:
         w.pop("stage_event", None)
         return {"event": "checks_passed", "task": t.id, "pr": pr}, {}
 
+    def trial(self, t):
+        """Run a `verify check:` task's card once, before its first `ready`, and record the result as `trial`.
+        Returns why the card could not run, else None."""
+        why = None
+        try:
+            _, out = call_tasks(tasks.cmd_verify, tasks.TasksFile(self.path), t.id, TRIAL_TIMEOUT, "before")
+            result = out.get("result")
+            if result == "refused":
+                why = out.get("why")
+        except tasks.Usage as e:
+            result, why = "unknown", str(e)
+        if result not in ("pass", "fail"):
+            result = "unknown"
+        self.tset(t.id, trial=result)
+        self.log(t, event="trial", result=result, reason=why or TRIAL_REASONS.get(result))
+        return why
+
     def ready(self, t, w, snap, sha, ev, settings, top):
         """`ready` once per head SHA: a done task's PR with its checks green on that head, bots clean, no
-        unresolved in-scope threads, and its approval satisfied. `[hooks] on_ready` runs once per PR when
-        the PR first reaches that clean state, before the merge decision."""
+        unresolved in-scope threads, and its approval satisfied. `[hooks] on_ready` runs once per head SHA
+        when that head first reaches the clean state, before the merge decision. Clean but not approved:
+        `awaiting_approval` once per head SHA."""
         pr = t.get("pr")
-        if not sha or ev["result"] != "passed" or snap.get("merge_state") == "DIRTY":
+        if not sha or snap.get("state") != "OPEN" or ev["result"] != "passed" or snap.get("merge_state") == "DIRTY":
             return None
         bstate, bev = self.wait_bots(t, w, pr, snap, sha, ev, settings)
         if bstate == "event":
             return bev
         if bstate != "clean":
             return None
+        found = self.assess_bots(t, w, pr, snap, sha, settings)
+        if found:
+            return found
         fstate, fev = self.check_feedback(t, w, forges.forge_for(pr), pr, snap, sha, settings, top)
         if fstate == "event":
             return fev
         if fstate != "clean":
             return None
-        self.run_on_ready(t, w, pr, sha, settings)
-        if w.get("ready_notified_sha") == sha or not approval_satisfied(snap, settings["approval"]):
+        hook = self.run_on_ready(t, w, pr, sha, settings)
+        if hook == "stopped":
+            return None  # the head moved: the next poll takes it, and its own on_ready run
+        if hook:
+            return hook, {}
+        if w.get("ready_notified_sha") == sha:
             return None
-        policy = tasks.effective_merge(t.get("merge"), settings["merge"]["policy"])
-        self.log(t, event="ready", sha=sha, effective_merge=policy)
-        return ({"event": "ready", "task": t.id, "pr": pr, "sha": sha, "effective_merge": policy},
+        if not approval_satisfied(snap, settings["approval"]):
+            if w.get("awaiting_approval_sha") == sha:
+                return None
+            decision = REVIEW_WORDS.get(snap.get("review_decision") or "") or "no approving review"
+            bots = settings["approval"]["bots"]
+            clean = "its checks passed" + (" and %s reviewed it" % ", ".join(bots) if bots else "")
+            say = ("PR #%s waits for approval on `%s`: %s, and [approval] require = \"forge\" needs an approving "
+                   "review on the forge (now: %s)." % (snap.get("number"), sha[:7], clean, decision))
+            self.log(t, event="awaiting_approval", sha=sha)
+            return ({"event": "awaiting_approval", "task": t.id, "pr": pr, "sha": sha,
+                     "review_decision": snap.get("review_decision") or None, "say": say},
+                    {"awaiting_approval_sha": sha})
+        why = None
+        if (t.get("verify") or "").startswith("check:") and not t.get("trial") and not t.get("merged"):
+            why = self.trial(t)
+            t = self.task(t.id)
+        cap, reason = tasks.merge_cap(self.tf, t)
+        policy = tasks.effective_merge(t.get("merge"), settings["merge"]["policy"], cap)
+        lowered = {}
+        if policy != tasks.effective_merge(t.get("merge"), settings["merge"]["policy"]):
+            # A refusal's own words beat the cap's "cannot evaluate", unless the card caps lower still.
+            lowered["merge_reason"] = why if why and cap == "ask" else reason
+        self.log(t, event="ready", sha=sha, effective_merge=policy, **lowered)
+        return (dict({"event": "ready", "task": t.id, "pr": pr, "sha": sha, "effective_merge": policy}, **lowered),
                 {"ready_notified_sha": sha})
+
+    def joined_queue(self, t, w, sha):
+        """A done task's PR that someone else put in the merge queue: stage `queued`, and `enqueued` once
+        per head SHA."""
+        self.set_stage(t, w, "queued")
+        tag = "enqueued:%s" % sha
+        if tag in (w.get("handled_shas") or []):
+            return None
+        self.log(t, event="enqueued", sha=sha)
+        say = ("%s's PR is in the merge queue, put there outside the kit: there is nothing to merge."
+               % t.id)
+        return {"event": "enqueued", "task": t.id, "pr": t.get("pr"), "say": say}, {"handled_shas": tag}
 
     def queued(self, t, w, snap, sha):
         """A PR hsk merge enqueued: `dequeued` once per head SHA when it left the queue after its last push
@@ -983,6 +1198,19 @@ class Watch:
         return {"event": "pending", "tasks": rows}
 
     def run(self, once=False):
+        if once:
+            return self.follow(True)
+        folder = ledger.run_dir(self.key)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "watch.lock"), "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                out({"event": "already_watching"})
+                return 0
+            return self.follow(False)
+
+    def follow(self, once):
         event = self.deliver_pending()
         if event:
             out(event)
@@ -1007,5 +1235,6 @@ class Watch:
                 return 0
             self.load()
             wake = min((self.pace.get(t.id, {}).get("due", 0.0) for t in self.active()), default=now)
-            time.sleep(max(0.0, wake - time.monotonic()))
+            # Wake at least every floor: a task another command set waiting is picked up without its delay.
+            time.sleep(min(self.floor, max(0.0, wake - time.monotonic())))
             self.load()

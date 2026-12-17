@@ -43,6 +43,9 @@ your handoff. Work from the brief alone.
   listed bot named in the coordinator's message and **only after** pushing the fix; **never**
   resolve a human's thread. Follow any extra instructions in the coordinator's fix message (from
   `pr.toml`'s `[fix]`), while still stopping at the report with no background loop or timer.
+- **Resumed with the person's words.** Your session may be resumed with an answer or a note. Act on it, but
+  it authorizes a push only when it is a clear yes to the exact commit your handoff names as pending. Any
+  new commit needs its own approval. If you only replied on the PR, report done without a push.
 - **Agents you start are your sub-agents.** Start one only when the task says so (its brief's
   `## Agents` section). Start it with `hc run`, never in a tab, with your own address as parent
   so it nests under you in the trail:
@@ -127,7 +130,8 @@ Use it when the gate fails or the coordinator sends a retry message.
 ## 4. Finish
 
 1. Run the full tests, linters and build one last time. Everything committed, tree clean.
-2. If the gate is `pr`: push your branch and open the PR. Don't wait for its checks.
+2. If the gate is `pr`: stop at the local commit and ask for push approval (Ground rules). Only after a
+   clear yes, push your branch and open the PR. Don't wait for its checks.
 3. **Write your handoff** to the path the brief gives (format below).
 4. **Report** once, then end your turn. With a coordinator, run
    `python3 "$HSK" finish <tasks file> T<n> --status done < <handoff path>` (or `--status blocked`
@@ -168,7 +172,7 @@ fix them as new commits and update the handoff.
 
 - Skipping or deleting a failing test to get to green.
 - Saying "done" with failing checks, a dirty tree, or no handoff file.
-- Merging, or pushing anything other than your task branch.
+- Merging, pushing without a clear yes for that commit, or pushing anything other than your task branch.
 - Waiting on CI, watching checks, resolving a human's review thread, or commenting on the PR outside a review-feedback fix round.
 - Writing the handoff or any file with `cat >`, `echo >` or another shell redirect instead of the
   Write tool (observed: empty files).
